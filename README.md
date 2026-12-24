@@ -1,0 +1,6 @@
+# Imágenes de prueba para ESP32-S3
+
+Se graban en la dirección 0x0. Haz antes una copia del firmware de la placa.
+
+- `s3-hito3.bin`: `examples/esp_idf`. Texto, memoria, errores y dos tareas. Termina con `BLOOD OK`.
+- `s3-2pulgadas-hito4.bin`: `examples/esp32_s3_touch`, para la ESP32-S3-Touch-LCD-2.
