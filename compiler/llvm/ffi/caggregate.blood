@@ -59,6 +59,13 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
         CAbi.SysV64 => sysv_agg(m, mut memo.abi, def, tname, l)
         CAbi.Win64 => win64_agg(l)
         CAbi.Wasm32 => wasm32_agg(m, mut memo.abi, def, tname, l, is_struct)
+        CAbi.Ilp32 => rv32_agg(l)
+        CAbi.Ilp32f => {
+            if (l.size <= 8 || l.align > 8) && rv32_flattens_float(m, def, 0) {
+                fail BodyGap { reason: "C record `$tname` of ${l.size} bytes holds a float, and ilp32f passes such a record in FP registers, which is not supported yet: pass it by pointer" }
+            }
+            rv32_agg(l)
+        }
     }
 }
 
@@ -68,6 +75,42 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
 priv fn byval_agg(tname: str, l: TypeLayout, floor: u64) -> CAgg {
     let arg_align: u64 = if l.align < floor { floor } else { l.align }
     CAgg { pass: CPass.ByVal, ty: "ptr", ret: "ptr", arg: "ptr byval($tname) align ${arg_align}", size: l.size, align: l.align, regs: 0, arg_align }
+}
+
+/// RISC-V RV32 integer calling convention (`clang/lib/CodeGen/Targets/RISCV.cpp`): a record of up
+/// to two 4-byte registers crosses in them as one integer of its own size, which LLVM splits, and
+/// a larger one behind a pointer to a caller copy, with `sret`.
+priv fn rv32_agg(l: TypeLayout) -> CAgg {
+    if l.size == 0 { return zero_sized_agg(l) }
+    if l.size > 8 {
+        return CAgg { pass: CPass.Memory, ty: "ptr", ret: "ptr", arg: "ptr noalias nonnull align ${l.align}", size: l.size, align: l.align, regs: 0 }
+    }
+    let ty: str = "i${8 * l.size}"
+    CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs: l.size }
+}
+
+/// Whether flattening record `def` as the RISC-V hardware float convention does reaches a `float`
+/// or `half`. Tagged enums are unions to C and never flatten.
+priv fn rv32_flattens_float(m: BirModule, def: u32, depth: u32) -> bool {
+    if depth > SYSV_ALIGN_MAX_DEPTH { return true }
+    for s in m.structs {
+        if s.def != def { continue }
+        for f in s.fields {
+            if rv32_ty_flattens_float(m, f.ty, depth) { return true }
+        }
+        return false
+    }
+    false
+}
+
+priv fn rv32_ty_flattens_float(m: BirModule, ty: u32, depth: u32) -> bool {
+    if depth > SYSV_ALIGN_MAX_DEPTH || ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Scalar { scalar } => scalar is BirScalar.F32 | BirScalar.F16
+        BirTypeNode.Array { elem, .. } => rv32_ty_flattens_float(m, elem, depth + 1)
+        BirTypeNode.Struct { def } => rv32_flattens_float(m, def, depth + 1)
+        _ => false
+    }
 }
 
 /// WebAssembly basic C ABI (`clang/lib/CodeGen/Targets/WebAssembly.cpp`): empty records cross as

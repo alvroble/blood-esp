@@ -1,4 +1,4 @@
-/// Tests for `target_profile.blood`: all 18 `TARGET_PROFILES` rows, the ten Apple arm64
+/// Tests for `target_profile.blood`: all 20 `TARGET_PROFILES` rows, the ten Apple arm64
 /// destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
 /// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
 /// `bind.Pack` roundtrip.
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len == 18
-    for i in 0..18 {
+test "all 20 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len == 20
+    for i in 0..20 {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == Option.Some(ParsedTarget { target: p.target, env: triple_default_env(p.os) })
@@ -25,7 +25,10 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_windows(p.target) == (p.os is TargetOsKind.Windows)
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
-        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
+        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown || p.is_esp_idf())
+        assert target_is_esp_idf(p.target) == p.is_esp_idf() && p.is_esp_idf() == (p.arch is TargetArch.Riscv32)
+        assert target_has_process(p.target) == p.has_process() && p.has_process() == !(p.is_wasm() || p.is_esp_idf())
+        assert (esp_isa_flags(p.target) is Option.Some(_)) == p.is_esp_idf()
         assert target_ptr_width(p.target) == p.ptr_width
         assert target_stores_le(p.target) == (p.endian is Endian.Little)
         assert target_blame_section(p.target) == p.blame_section_name()
@@ -36,7 +39,7 @@ test "all 18 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..18 {
+        for j in (i + 1)..20 {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -336,5 +339,27 @@ test "unified target_from_triple accepts versioned and unversioned Apple app tri
         "aarch64-linux-androidabc", "x86_64-linux-android28", "wasm32-linux-android28",
     ] {
         assert target_from_triple(bad) is Option.None
+    }
+}
+
+test "ESP-IDF rows pair each chip with its own triple, float ABI and ISA" {
+    let c3 = target_profile(LlvmTarget.Riscv32Esp32C3)
+    let p4 = target_profile(LlvmTarget.Riscv32Esp32P4)
+    assert c3.c_abi == CAbi.Ilp32 && p4.c_abi == CAbi.Ilp32f
+    assert esp_isa_flags(LlvmTarget.Riscv32Esp32C3) == Option.Some(("-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"))
+    assert esp_isa_flags(LlvmTarget.Riscv32Esp32P4) == Option.Some(("-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"))
+    for p in [c3, p4] {
+        assert p.ptr_width == PtrWidth.B32 && c_abi_ptr(p.c_abi) == PtrWidth.B32
+        assert p.obj_format == ObjFormat.Elf && p.uses_comdat() && p.blame_section_name() == ""
+        assert p.os_tag() == 3u8 && p.errno_fn_name() == "__errno"
+        assert rt_tls_model(RtMode.Library, p.target) == "thread_local(localexec)"
+        assert target_c_symbol_alias(p.target, "__errno_location") == Option.Some("__errno")
+        for kind in [CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off] {
+            assert c_target_int_bits(p.target, kind) == 32u64
+        }
+    }
+    // The bare architecture names no chip, so it cannot choose an ISA or a float ABI.
+    for bad in ["riscv32", "riscv32-unknown-elf", "riscv32-esp-elf", "riscv32-esp32p4-elf", "esp32", "esp32s3"] {
+        assert target_from_name_or_triple(bad) is Option.None
     }
 }

@@ -1,0 +1,30 @@
+namespace espdemo;
+
+/// The greatest common divisor by Euclid's algorithm: integers only, no heap.
+@export("blood_gcd")
+pub fn gcd(a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// FNV-1a over a slice: a pointer and length from C, and a 64-bit result in two registers.
+@export("blood_checksum")
+pub fn checksum(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..data.len {
+        h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+/// Linear interpolation: ESP32-P4 passes `f32` in FP registers and ESP32-C3 in integer ones.
+@export("blood_lerp")
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn main() {}

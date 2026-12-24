@@ -1047,7 +1047,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
             text
         }
     }
-    let buf_flush = if target_is_wasm(target) { Option<UnitSym>.None } else { spec.buf_flush_sym }
+    let buf_flush = if !target_has_process(target) { Option<UnitSym>.None } else { spec.buf_flush_sym }
     let main_ir = entry_emit_main(spec, target, buf_flush, mut traps)?
     let meta = match spec.kind {
         EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => support.meta.clone()

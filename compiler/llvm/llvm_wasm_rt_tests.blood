@@ -1616,22 +1616,21 @@ test "wasm32 runtime delegates arena overflow teardown to arena_release and omit
 }
 
 test "freestanding_rt_ir isolates target-specific page sources and rejects hosted or malformed inputs" {
-    let wasm_pages = wasm_linear_memory_page_source()
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Shared), LlvmTarget.Wasm32Unknown, wasm_pages)?; false } catch { BodyGap { .. } => true }
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.X86_64Linux, wasm_pages)?; false } catch { BodyGap { .. } => true }
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Wasi, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Shared), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: wasm_linear_memory_page_source() })?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.X86_64Linux, FreestandingLibc.Emitted { pages: wasm_linear_memory_page_source() })?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Wasi, FreestandingLibc.Emitted { pages: wasm_linear_memory_page_source() })?; false } catch { BodyGap { .. } => true }
     let mismatched_rt = RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false }
-    assert try { let _ = freestanding_rt_ir(mismatched_rt, LlvmTarget.Wasm32Unknown, wasm_pages)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(mismatched_rt, LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: wasm_linear_memory_page_source() })?; false } catch { BodyGap { .. } => true }
     for bad in ["__heap_base", "@", "@bad name"] {
         let bad_sym = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: bad.clone(), grow_to_blocks: [("entry", ["ret i1 false"])] }
-        assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, bad_sym)?; false } catch { BodyGap { .. } => true }
+        assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: bad_sym })?; false } catch { BodyGap { .. } => true }
     }
     let bad_blocks = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [] }
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, bad_blocks)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: bad_blocks })?; false } catch { BodyGap { .. } => true }
     let empty_label = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [("", ["ret i1 false"])] }
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, empty_label)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: empty_label })?; false } catch { BodyGap { .. } => true }
     let empty_body = FreestandingPageSource { intrinsics: [], global_decls: "", heap_base_sym: "@__heap_base", grow_to_blocks: [("entry", [])] }
-    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, empty_body)?; false } catch { BodyGap { .. } => true }
+    assert try { let _ = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: empty_body })?; false } catch { BodyGap { .. } => true }
 
     let alias_rt = RtInput { target: "wasm32-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library }
     assert alias_rt.emit_wasm_rt_ir()? == wasm_rt_input(RtMode.Library).emit_wasm_rt_ir()?
@@ -1657,7 +1656,7 @@ test "freestanding_rt_ir isolates target-specific page sources and rejects hoste
             ]),
         ],
     }
-    let custom_ir = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, custom_pages)?
+    let custom_ir = freestanding_rt_ir(wasm_rt_input(RtMode.Program), LlvmTarget.Wasm32Unknown, FreestandingLibc.Emitted { pages: custom_pages })?
     assert custom_ir.contains("@__custom_heap_start = external hidden global i8\n")
     assert custom_ir.contains("%hb = ptrtoint ptr @__custom_heap_start to i32")
     assert !custom_ir.contains("@__heap_base")
@@ -1704,7 +1703,8 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
     ] {
         let link = rt_visibility(mode)
         let ir: str = ""
-        push_freestanding_globals(mut ir, target, mode, link, 65536u64, FreestandingExportFrame.Tracked, FreestandingHostExports.Anchored, pages)
+        push_freestanding_alloc_globals(mut ir, pages, rt_tls_model(mode, target))
+        push_freestanding_globals(mut ir, target, mode, link, 65536u64, FreestandingExportFrame.Tracked, FreestandingHostExports.Anchored)
         push_freestanding_cell_and_arena(mut ir, target, link, mode, FreestandingExportFrame.Tracked, Option.None)
         if want_tls == "thread_local(initialexec)" {
             assert !ir.contains("thread_local global")
@@ -1862,4 +1862,24 @@ test "wasm32 i128 division, remainder, and arithmetic shift libcalls match BigIn
             }
         }
     }
+}
+
+test "the ESP-IDF runtime declares newlib's allocator and string functions instead of defining them" {
+    for (target, name) in [(LlvmTarget.Riscv32Esp32C3, "riscv32-esp32c3-none-elf"), (LlvmTarget.Riscv32Esp32P4, "riscv32-esp32p4-none-elf")] {
+        let ir = unit_rt_ir(RtInput { target: name.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?
+        assert ir.contains("target triple = \"${target_profile(target).triple()}\"")
+        for f in ["malloc", "free", "posix_memalign", "strlen", "write"] {
+            let declared: u64 = 0u64
+            for line in ir.split("\n") {
+                if !line.contains(" @$f(") { continue }
+                assert !line.starts_with("define ")
+                if line.starts_with("declare ") { declared += 1u64 }
+            }
+            assert declared == 1u64
+        }
+        for f in ["@memcpy(", "@memset(", "@memmove(", "@printf(", "@llvm.wasm.", "@__blood_wasm_alloc("] { assert !ir.contains(f) }
+        assert ir.contains("@__multi3(") && ir.contains("call i32 @write(i32 2, ptr %buf, i32 %n)")
+        assert ir.contains("thread_local(localexec) global") && !ir.contains("thread_local global")
+    }
+    assert try { let _ = esp_idf_rt_ir(wasm_rt_input(RtMode.Library), LlvmTarget.Wasm32Unknown)?; false } catch { BodyGap { .. } => true }
 }

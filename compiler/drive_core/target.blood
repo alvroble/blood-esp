@@ -54,10 +54,15 @@ pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target:
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
 
+/// ESP32-C3 under ESP-IDF (RV32IMC, soft float): a static archive an ESP-IDF project links.
+pub const ESP32C3: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Esp32C3, env: compiler.ParsedEnv.EspIdf } }
+/// ESP32-P4 under ESP-IDF (RV32IMAFC, single-precision float): a static archive like `ESP32C3`.
+pub const ESP32P4: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Esp32P4, env: compiler.ParsedEnv.EspIdf } }
+
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither one of the eighteen short names nor a triple of a supported target.
+    /// `text` is neither one of the twenty short names nor a triple of a supported target.
     Unrecognized { text: str },
 }
 
@@ -121,7 +126,7 @@ pub fn Target.is_windows(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Coff
 }
 
-/// Whether `t` emits ELF objects (Linux GNU, musl, or Android).
+/// Whether `t` emits ELF objects (Linux GNU, musl, Android, or ESP-IDF).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_elf(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Elf
@@ -151,7 +156,13 @@ pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
 }
 
-/// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,
+/// Whether `t` is an Espressif chip under ESP-IDF.
+@budget(max_heap_allocs: 0)
+pub fn Target.is_esp_idf(t: Target) -> bool {
+    t.profile().is_esp_idf()
+}
+
+/// The target `text` names: one of the twenty short names (`macos-arm64`, `wasm32-wasi`,
 /// `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-sim-arm64`, `watchos-arm64`, ...),
 /// one of the three bare WebAssembly spellings (`wasm32`, `wasi`, `wasip1`), or an LLVM triple
 /// (`aarch64-apple-darwin`, `arm64-apple-tvos17.0`, `arm64-apple-ios17.0-macabi`,

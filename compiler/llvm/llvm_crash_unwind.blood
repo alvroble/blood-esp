@@ -75,7 +75,9 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         LlvmTarget.X86_64Windows
         | LlvmTarget.Aarch64Windows
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => .None
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.Riscv32Esp32C3
+        | LlvmTarget.Riscv32Esp32P4 => .None
     }
 }
 
@@ -98,6 +100,8 @@ pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
             let ret_sub: u64 = match target_profile(target).arch {
                 TargetArch.Aarch64 => 4
                 TargetArch.X86_64 | TargetArch.Wasm32 => 1
+                // A compressed `c.jalr` is the shortest call.
+                TargetArch.Riscv32 => 2
             }
             CrashTargetLayout {
                 sigbus: 0, sig_unblock: 0, sa_size: 0, sa_handler_off: 0, sa_flags_off: 0, sa_flags: 0,

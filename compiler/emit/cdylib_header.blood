@@ -492,7 +492,7 @@ priv fn hdr_wrap_guarded(header_path: str, defines: Vec<str>, decls: str, needs_
 /// `param_names` holds each export's source parameter names by C symbol; a missing one prints
 /// `pN`. `rt_prefix` renames the five native embedding-runtime host hooks structurally and
 /// prefixes the include guard when non-empty (empty or `blood` keeps the default spellings and
-/// guard; wasm emits no hooks). A closed unit that is not a root is reachable code, never a public
+/// guard; wasm and ESP-IDF emit no hooks). A closed unit that is not a root is reachable code, never a public
 /// library symbol. A const sharing its C name with another const or an exported function is
 /// refused.
 pub fn cdylib_emit_header_with(prog: blood.query.ClosedBundle, header_path: str, param_names: Map<str, Vec<str>>, root_lins: Vec<blood.ingest.Lineage>, consts: Vec<HeaderConst>, rt_prefix: str) -> str fails { EmitFault } {
@@ -500,7 +500,7 @@ pub fn cdylib_emit_header_with(prog: blood.query.ClosedBundle, header_path: str,
     if rt_prefix != "" && !blood.drive_core.rt_prefix_ok(rt_prefix) {
         fail EmitFault.BodyGap { item: rt_prefix.clone(), reason: "invalid --rt-prefix `$rt_prefix`" }
     }
-    let is_wasm = compiler.target_is_wasm(target)
+    let is_wasm = !compiler.target_has_process(target)
     let rt_hooks: Vec<str> = if is_wasm { [] } else { blood.drive_core.cdylib_host_hooks_for(rt_prefix) }
     let is_p32 = compiler.c_abi_ptr(compiler.c_abi(target)) is compiler.PtrWidth.B32
     let HdrCollected { st, exports, seen_names } = hdr_collect_exports(prog, param_names, root_lins, rt_hooks, is_wasm)?

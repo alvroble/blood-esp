@@ -302,7 +302,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
     let unwind_eh: bool = embeds_eh || cb_uw_eh
-    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let mask_node: bool = !unwind_eh && !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && target_has_process(target)
     let (env_ty, _, _, res_ty, res_al): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
     let t = Tramp { allocas: "", site_fn: memo_blame_symbol(m, memo, key)?, target }
     let head: str = ""

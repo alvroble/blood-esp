@@ -1,0 +1,14 @@
+/// ESP-IDF runtime seam over `compiler/llvm/runtime/freestanding.blood`.
+///
+/// Blood builds a static archive for an ESP-IDF project, so newlib, the heap and the console come
+/// from ESP-IDF and `rt.ll` declares them. The archive writer localizes every symbol but the
+/// `@export` roots, so the stubs that remain (`mmap`, `pthread_*`, `_exit`) never replace ESP-IDF's.
+namespace compiler;
+
+/// Emit the shared runtime IR (`rt.ll`) for the ESP-IDF `target`.
+pub fn esp_idf_rt_ir(rt: RtInput, target: LlvmTarget) -> str fails { BodyGap } {
+    if !target_is_esp_idf(target) {
+        fail BodyGap { reason: "ESP-IDF runtime requires an ESP-IDF target, got ${rt.target}" }
+    }
+    freestanding_rt_ir(rt, target, FreestandingLibc.Linked)?
+}

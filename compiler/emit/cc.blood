@@ -68,7 +68,8 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
         if pt.is_windows() {
             for wf in WINDOWS_NATIVE_FORWARD_FLAGS { out.push(wf.clone()) }
         } else if pt.is_elf() {
-            out.push("-fPIC")
+            // An ESP-IDF image loads at one fixed address.
+            out.push(if pt.is_esp_idf() { "-fno-pic" } else { "-fPIC" })
         }
     }
     out

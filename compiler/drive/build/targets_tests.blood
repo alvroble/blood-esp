@@ -879,8 +879,12 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
     let win_rule = qv2_link_refusal(.StaticLib, "windows-x64", Option.None)
-    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple and Linux ELF targets only; 'windows-x64' is not supported"
+    assert win_rule is Option.Some(why) && why == "--staticlib is supported for arm64 Apple, Linux ELF and ESP-IDF targets only; 'windows-x64' is not supported"
     assert qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None) is Option.Some(_)
+    assert qv2_link_refusal(.StaticLib, "esp32p4", Option.Some("app.h")) is Option.None
+    for kind in [blood.drive_core.LinkKind.Executable, .CDylib, .Dylib, .HostExport] {
+        assert qv2_link_refusal(kind, "esp32p4", Option.None) is Option.Some(why) && why.starts_with("ESP-IDF targets build static archives only")
+    }
     assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(_)
     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
     assert qv2_link_refusal(.CDylib, "android-arm64", Option.None) is Option.None

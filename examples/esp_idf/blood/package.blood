@@ -1,0 +1,6 @@
+Package {
+    name: "espdemo"
+    version: "0.1.0"
+    entry: "espdemo.main"
+    ffi: Ffi { symbols: ["blood_*"] }
+}
