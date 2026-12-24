@@ -605,7 +605,7 @@ priv fn longjmp_sym_for(mut out: str, target: LlvmTarget) -> str {
     if target_is_windows(target) {
         ensure_rt_decl(mut out, "@longjmp", RT_DECL_LONGJMP)
         "@longjmp"
-    } else { "@_longjmp" }
+    } else { "@${target_setjmp_abi(target).longjmp_sym}" }
 }
 
 /// Emit prerequisite declarations and the `define ... entry:` prologue shared by the native trap

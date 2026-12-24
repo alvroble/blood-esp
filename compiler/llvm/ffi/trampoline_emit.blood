@@ -372,7 +372,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     for b in backs { body.push(b) }
     let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, target, cb.ret, value_ty, value)?
     let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if cb_uw_eh { " personality ptr @__objc_personality_v0" } else { "" }
-    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}$head$body"
+    let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped && !target_is_esp_idf(target))}#0$pers {\nentry:\n${t.allocas}$head$body"
     tramp_arena_restore(mut out, m, flags)
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
     push_cb_sentinel_pop(mut out, embeds_eh, mask_node, pal)

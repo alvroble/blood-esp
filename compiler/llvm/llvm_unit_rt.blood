@@ -361,7 +361,6 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if target_is_freestanding(target) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
-            LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => esp_idf_rt_ir(rt, target)?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
@@ -382,6 +381,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else if target is LlvmTarget.Wasm32Wasi {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
+    } else if target_is_esp_idf(target) {
+        // newlib and ESP-IDF supply all of these; `_exit` is ESP-IDF's `abort`, which prints a backtrace.
+        push_c_decls_for(mut decls, ["printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free", "snprintf", "longjmp", "write", target_errno_fn(target)], pw)
     } else {
         push_c_decls_for(mut decls, ["printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free", "dup2", "snprintf", "_longjmp", "getenv", "write", "sigaltstack", "sigaction", "sigprocmask", "raise", target_errno_fn(target)], pw)
         if target_is_darwin(target) {
@@ -469,6 +471,10 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else {
         if target_is_windows(target) {
             push_windows_f16_libcalls(mut out)
+        }
+        if target_is_esp_idf(target) {
+            push_freestanding_multi3(mut out, link)
+            push_esp_alloc_wrappers(mut out, link)
         }
         if mode is .HostExport && target_is_darwin(target) {
             push_darwin_shared_tls_accessors(mut out)

@@ -69,7 +69,12 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             for wf in WINDOWS_NATIVE_FORWARD_FLAGS { out.push(wf.clone()) }
         } else if pt.is_elf() {
             // An ESP-IDF image loads at one fixed address.
-            out.push(if pt.is_esp_idf() { "-fno-pic" } else { "-fPIC" })
+            if pt.is_esp_idf() {
+                out.push("-fno-pic")
+                // FreeRTOS carves static TLS out of every task's stack, Blood's or not, so each
+                // task allocates the runtime's thread-locals on its first Blood call instead.
+                out.push("-femulated-tls")
+            } else { out.push("-fPIC") }
         }
     }
     out

@@ -840,7 +840,9 @@ pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fail
     def.allocas = take_entry_allocas(mut run.state)
     def.body = e.out
     e.out = ""
-    def.looped = run.state.looped
+    // `align 64` moves `.flash.text` off the start of its segment, where the ESP32-P4 and
+    // ESP32-S3 linker scripts overlay it with a placeholder.
+    def.looped = run.state.looped && !target_is_esp_idf(run.ctx.target)
     def
 }
 

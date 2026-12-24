@@ -8,7 +8,7 @@ set(blood_out "${CMAKE_CURRENT_BINARY_DIR}/blood")
 if(DEFINED ENV{BLOOD})
     set(blood_exe "$ENV{BLOOD}")
 else()
-    set(blood_exe "blood")
+    find_program(blood_exe blood REQUIRED)
 endif()
 file(GLOB blood_sources CONFIGURE_DEPENDS "${blood_dir}/*.blood")
 file(MAKE_DIRECTORY "${blood_out}")
@@ -17,7 +17,7 @@ add_custom_command(
     COMMAND "${blood_exe}" build . --emit staticlib --target ${IDF_TARGET}
             -o "${blood_out}/libespdemo.a" --emit-header "${blood_out}/espdemo.h"
     WORKING_DIRECTORY "${blood_dir}"
-    DEPENDS ${blood_sources}
+    DEPENDS ${blood_sources} "${blood_exe}"
     VERBATIM)
 add_custom_target(blood_espdemo DEPENDS "${blood_out}/libespdemo.a" "${blood_out}/espdemo.h")
 add_dependencies(${COMPONENT_LIB} blood_espdemo)

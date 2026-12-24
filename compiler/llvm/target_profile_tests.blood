@@ -25,7 +25,7 @@ test "all 20 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert target_is_windows(p.target) == (p.os is TargetOsKind.Windows)
         assert target_is_wasm(p.target) == (p.obj_format is ObjFormat.Wasm)
         assert target_is_freestanding(p.target) == p.is_freestanding()
-        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown || p.is_esp_idf())
+        assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)
         assert target_is_esp_idf(p.target) == p.is_esp_idf() && p.is_esp_idf() == (p.arch is TargetArch.Riscv32)
         assert target_has_process(p.target) == p.has_process() && p.has_process() == !(p.is_wasm() || p.is_esp_idf())
         assert (esp_isa_flags(p.target) is Option.Some(_)) == p.is_esp_idf()
@@ -352,7 +352,6 @@ test "ESP-IDF rows pair each chip with its own triple, float ABI and ISA" {
         assert p.ptr_width == PtrWidth.B32 && c_abi_ptr(p.c_abi) == PtrWidth.B32
         assert p.obj_format == ObjFormat.Elf && p.uses_comdat() && p.blame_section_name() == ""
         assert p.os_tag() == 3u8 && p.errno_fn_name() == "__errno"
-        assert rt_tls_model(RtMode.Library, p.target) == "thread_local(localexec)"
         assert target_c_symbol_alias(p.target, "__errno_location") == Option.Some("__errno")
         for kind in [CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off] {
             assert c_target_int_bits(p.target, kind) == 32u64

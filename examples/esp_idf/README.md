@@ -1,7 +1,14 @@
 # Blood functions in an ESP-IDF app
 
-`main/main.c` calls three functions from `blood/main.blood` and prints each result beside the one C
-computes. ESP-IDF owns startup, FreeRTOS and the drivers; Blood adds one static archive and a header.
+`main/main.c` calls the functions in `blood/main.blood` and checks each result. ESP-IDF owns startup,
+FreeRTOS and the drivers; Blood adds one static archive and a header.
+
+It covers numbers, text, lists on the heap, errors that Blood handles, and traps. A trap (a bad index,
+an overflow, no memory left) refuses that one call: Blood returns zero, `blood_last_trap_code()` and
+`blood_last_trap_msg()` say why, and the program goes on. Two FreeRTOS tasks then call Blood at once,
+and the heap must end as it began.
+
+Give a task that calls Blood 8 KB of stack, as `sdkconfig.defaults` does for `app_main`.
 
 ## Build it
 

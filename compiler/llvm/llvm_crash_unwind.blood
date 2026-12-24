@@ -999,7 +999,7 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
         push_windows_crash_runtime(mut out, link, target, library, mode)
         return
     }
-    if target_is_wasm(target) {
+    if !target_has_process(target) {
         push_wasm_crash_stubs(mut out, link)
         return
     }

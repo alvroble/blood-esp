@@ -528,8 +528,8 @@ pub fn TargetProfile.is_wasm(p: TargetProfile) -> bool { p.obj_format is ObjForm
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_freestanding(p: TargetProfile) -> bool {
     match p.os {
-        TargetOsKind.Unknown | TargetOsKind.EspIdf => true,
-        TargetOsKind.MacOs | TargetOsKind.Linux | TargetOsKind.Windows | TargetOsKind.Wasi
+        TargetOsKind.Unknown => true,
+        TargetOsKind.EspIdf | TargetOsKind.MacOs | TargetOsKind.Linux | TargetOsKind.Windows | TargetOsKind.Wasi
         | TargetOsKind.Ios | TargetOsKind.IosSimulator | TargetOsKind.MacCatalyst
         | TargetOsKind.Tvos | TargetOsKind.TvosSimulator
         | TargetOsKind.VisionOs | TargetOsKind.VisionOsSimulator
@@ -542,7 +542,7 @@ pub fn TargetProfile.is_freestanding(p: TargetProfile) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_esp_idf(p: TargetProfile) -> bool { p.os is TargetOsKind.EspIdf }
 
-/// Whether this target's code runs inside an OS process, with signals, a `setjmp` trap firewall
+/// Whether this target's code runs inside an OS process, with signals, an environment
 /// and an image loader. WebAssembly modules and ESP-IDF images have none of the three.
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.has_process(p: TargetProfile) -> bool { !p.is_wasm() && !p.is_esp_idf() }

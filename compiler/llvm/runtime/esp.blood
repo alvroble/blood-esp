@@ -1,14 +1,29 @@
-/// ESP-IDF runtime seam over `compiler/llvm/runtime/freestanding.blood`.
-///
-/// Blood builds a static archive for an ESP-IDF project, so newlib, the heap and the console come
-/// from ESP-IDF and `rt.ll` declares them. The archive writer localizes every symbol but the
-/// `@export` roots, so the stubs that remain (`mmap`, `pthread_*`, `_exit`) never replace ESP-IDF's.
+/// ESP-IDF additions to the native shared runtime (`compiler/llvm/llvm_unit_rt.blood`).
 namespace compiler;
 
-/// Emit the shared runtime IR (`rt.ll`) for the ESP-IDF `target`.
-pub fn esp_idf_rt_ir(rt: RtInput, target: LlvmTarget) -> str fails { BodyGap } {
-    if !target_is_esp_idf(target) {
-        fail BodyGap { reason: "ESP-IDF runtime requires an ESP-IDF target, got ${rt.target}" }
-    }
-    freestanding_rt_ir(rt, target, FreestandingLibc.Linked)?
+/// `malloc`, `calloc` and `realloc` at 16-byte alignment, which Blood's buffers and `align 16`
+/// accesses rely on. ESP-IDF's heap aligns to 4, so the archive link sends the library's own
+/// calls here (`--wrap`), and `free` takes the result either way. The rest of the image keeps
+/// ESP-IDF's functions.
+pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
+    ensure_rt_decl(mut out, "@llvm.memset.p0.i32", "declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)")
+    ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i32", "declare void @llvm.memcpy.p0.p0.i32(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i32, i1 immarg)")
+    ensure_rt_decl(mut out, "@llvm.umul.with.overflow.i32", "declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32) nounwind readnone")
+    out.push("declare i32 @heap_caps_get_allocated_size(ptr) nounwind\n")
+    push_ir_fn(mut out, "define ${link}noalias ptr @__wrap_malloc(i32 %n) #0", [
+        ("entry", ["%slot = alloca ptr, align 4", "store ptr null, ptr %slot, align 4", "%rc = call i32 @posix_memalign(ptr %slot, i32 16, i32 %n)", "%p = load ptr, ptr %slot, align 4", "ret ptr %p"]),
+    ])
+    push_ir_fn(mut out, "define ${link}noalias ptr @__wrap_calloc(i32 %count, i32 %size) #0", [
+        ("entry", ["%m = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 %count, i32 %size)", "%n = extractvalue { i32, i1 } %m, 0", "%ov = extractvalue { i32, i1 } %m, 1", "br i1 %ov, label %none, label %alloc"]),
+        ("alloc", ["%p = call ptr @__wrap_malloc(i32 %n)", "%null = icmp eq ptr %p, null", "br i1 %null, label %none, label %zero"]),
+        ("zero", ["call void @llvm.memset.p0.i32(ptr align 16 %p, i8 0, i32 %n, i1 false)", "ret ptr %p"]),
+        ("none", ["ret ptr null"]),
+    ])
+    // `null` leaves `old` as it was, as `realloc` promises, so the block is copied rather than handed
+    // to the heap's own `realloc`, whose result may no longer be aligned.
+    push_ir_fn(mut out, "define ${link}ptr @__wrap_realloc(ptr %old, i32 %n) #0", [
+        ("entry", ["%p = call ptr @__wrap_malloc(i32 %n)", "%fail = icmp eq ptr %p, null", "%fresh = icmp eq ptr %old, null", "%done = or i1 %fail, %fresh", "br i1 %done, label %out, label %copy"]),
+        ("copy", ["%had = call i32 @heap_caps_get_allocated_size(ptr %old)", "%less = icmp ult i32 %had, %n", "%keep = select i1 %less, i32 %had, i32 %n", "call void @llvm.memcpy.p0.p0.i32(ptr align 16 %p, ptr align 4 %old, i32 %keep, i1 false)", "call void @free(ptr %old)", "br label %out"]),
+        ("out", ["ret ptr %p"]),
+    ])
 }

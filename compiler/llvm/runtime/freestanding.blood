@@ -18,16 +18,6 @@ priv struct FreestandingIntrinsicDecl {
     decl: str
 }
 
-/// Who supplies the C library a freestanding image calls.
-///
-/// `Emitted` defines the allocator, string, math and stdio functions in `rt.ll` over `pages`.
-/// `Linked` declares them instead, because the image links a real C library (ESP-IDF's newlib),
-/// whose allocator already serializes tasks and whose `memcpy` must not lower into itself.
-priv enum FreestandingLibc {
-    Emitted { pages: FreestandingPageSource }
-    Linked
-}
-
 /// Target-specific heap backing plugged into the freestanding 32-bit allocator.
 ///
 /// `grow_to_blocks` supplies the basic blocks of `define private i1 @__blood_wasm_grow_to(i64 %end64) #0`.
@@ -67,9 +57,9 @@ priv enum FreestandingCloneFree {
     Direct
 }
 
-/// Emit the self-contained freestanding 32-bit shared runtime IR (`rt.ll`) for `target`, with
-/// its C library supplied as `libc` states.
-priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, libc: FreestandingLibc) -> str fails { BodyGap } {
+/// Emit the self-contained freestanding 32-bit shared runtime IR (`rt.ll`) for `target` using
+/// `pages` as the allocator's initial heap base and growth hook.
+priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingPageSource) -> str fails { BodyGap } {
     if rt.mode is RtMode.Shared {
         fail BodyGap { reason: "shared runtime is supplied by the host" }
     }
@@ -83,7 +73,17 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, libc: FreestandingLi
     if !(target_from_name_or_triple(rt.target.trim()) is .Some(parsed) && parsed.target == target) {
         fail BodyGap { reason: "freestanding runtime target ${triple} does not match RtInput target ${rt.target}" }
     }
-    if libc is FreestandingLibc.Emitted { pages } { check_freestanding_pages(pages)? }
+    if !unit_sym_ok(pages.heap_base_sym) {
+        fail BodyGap { reason: "freestanding page source has invalid heap base symbol: ${pages.heap_base_sym}" }
+    }
+    if pages.grow_to_blocks.len() == 0 {
+        fail BodyGap { reason: "freestanding page source requires non-empty grow_to blocks" }
+    }
+    for (label, insts) in pages.grow_to_blocks {
+        if label.len() == 0 || insts.len() == 0 {
+            fail BodyGap { reason: "freestanding page source grow_to block must have a non-empty label and body" }
+        }
+    }
     let frame: FreestandingExportFrame = match rt.mode {
         RtMode.Library | RtMode.HostExport => FreestandingExportFrame.Tracked
         RtMode.Program | RtMode.Resident | RtMode.Shared => FreestandingExportFrame.Omitted
@@ -97,32 +97,11 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, libc: FreestandingLi
     let link = rt_visibility(rt.mode)
     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
     out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
-    match libc {
-        FreestandingLibc.Emitted { pages } => {
-            push_freestanding_intrinsics(mut out, pages.intrinsics)
-            push_freestanding_alloc_globals(mut out, pages, rt_tls_model(rt.mode, target))
-        }
-        FreestandingLibc.Linked => push_freestanding_intrinsics(mut out, [])
-    }
-    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports)
-    match libc {
-        FreestandingLibc.Emitted { pages } => {
-            push_freestanding_allocator(mut out, target, link, host_exports, pages)
-            push_freestanding_multi3(mut out, link)
-            push_freestanding_libc_primitives(mut out, link)
-            push_freestanding_clock_stub(mut out, link)
-            push_freestanding_os_stubs(mut out, link)
-            push_freestanding_libc_stubs(mut out, link, FreestandingWriteStubs.Included)
-        }
-        FreestandingLibc.Linked => {
-            push_linked_libc_allocator(mut out, link, host_exports)
-            push_freestanding_multi3(mut out, link)
-            push_freestanding_clock_stub(mut out, link)
-            push_freestanding_os_stubs(mut out, link)
-            push_linked_libc_stderr(mut out, link)
-        }
-    }
-    push_freestanding_thread_stubs(mut out, link)
+    push_freestanding_intrinsics(mut out, pages)
+    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports, pages)
+    push_freestanding_allocator(mut out, target, link, host_exports, pages)
+    push_freestanding_libc_primitives(mut out, link)
+    push_freestanding_rtsys_stubs(mut out, link)
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
     out.push("\n")
     push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
@@ -132,21 +111,6 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, libc: FreestandingLi
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
     out
-}
-
-/// Refuse a page source that names no heap base or whose growth hook has an empty block.
-priv fn check_freestanding_pages(pages: FreestandingPageSource) fails { BodyGap } {
-    if !unit_sym_ok(pages.heap_base_sym) {
-        fail BodyGap { reason: "freestanding page source has invalid heap base symbol: ${pages.heap_base_sym}" }
-    }
-    if pages.grow_to_blocks.len() == 0 {
-        fail BodyGap { reason: "freestanding page source requires non-empty grow_to blocks" }
-    }
-    for (label, insts) in pages.grow_to_blocks {
-        if label.len() == 0 || insts.len() == 0 {
-            fail BodyGap { reason: "freestanding page source grow_to block must have a non-empty label and body" }
-        }
-    }
 }
 
 /// Target-neutral integer intrinsic declarations shared by the freestanding runtime and WASI
@@ -167,9 +131,9 @@ priv const FREESTANDING_MEM_INTRINSIC_DECLS: [FreestandingIntrinsicDecl; 3] = [
     FreestandingIntrinsicDecl { sym: "@llvm.memset.p0.i32", decl: "declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)" },
 ]
 
-priv fn push_freestanding_intrinsics(mut out: str, extra: Vec<FreestandingIntrinsicDecl>) {
-    for i in 0..extra.len() {
-        out.push(extra[i].decl)
+priv fn push_freestanding_intrinsics(mut out: str, pages: FreestandingPageSource) {
+    for i in 0..pages.intrinsics.len() {
+        out.push(pages.intrinsics[i].decl)
         out.push("\n")
     }
     for i in 0..FREESTANDING_CORE_INTRINSIC_DECLS.len() {
@@ -198,7 +162,8 @@ priv fn ensure_freestanding_alloc_intrinsics(mut out: str, pages: FreestandingPa
     }
 }
 
-priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports) {
+priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports, pages: FreestandingPageSource) {
+    push_freestanding_alloc_globals(mut out, pages, rt_tls_model(mode, target))
     out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
     if host_exports is FreestandingHostExports.Anchored {
         out.push("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\n\n")
@@ -439,38 +404,15 @@ priv fn push_freestanding_allocator(mut out: str, target: LlvmTarget, link: str,
     push_freestanding_alloc_libc(mut out, link)
 }
 
-/// The allocator hooks over a linked C library's `posix_memalign` and `free`.
-priv fn push_linked_libc_allocator(mut out: str, link: str, host_exports: FreestandingHostExports) {
-    out.push("declare noalias ptr @malloc(i32)\ndeclare void @free(ptr)\ndeclare i32 @posix_memalign(ptr, i32, i32)\ndeclare i32 @strlen(ptr nocapture readonly)\ndeclare i32 @write(i32, ptr, i32)\n\n")
-    let h_link = if host_exports is FreestandingHostExports.Omitted { link.clone() } else { "" }
-    push_ir_fn(mut out, "define ${h_link}ptr @blood_alloc(i32 %size, i32 %align) #0", [
-        // `posix_memalign` takes a power-of-two multiple of the pointer size.
-        ("entry", ["%slot = alloca ptr, align 4", "store ptr null, ptr %slot, align 4", "%al = call i32 @llvm.umax.i32(i32 %align, i32 4)", "%rc = call i32 @posix_memalign(ptr %slot, i32 %al, i32 %size)", "%ok = icmp eq i32 %rc, 0", "%p = load ptr, ptr %slot, align 4", "%r = select i1 %ok, ptr %p, ptr null", "ret ptr %r"]),
-    ])
-    push_ir_fn(mut out, "define ${h_link}void @blood_free(ptr %p, i32 %size) #0", [
-        ("entry", ["tail call void @free(ptr %p)", "ret void"]),
-    ])
-    push_ir_fn(mut out, "define ${h_link}ptr @__blood_last_trap_ptr() #0", [
-        ("entry", ["ret ptr @__blood_last_trap"]),
-    ])
-}
-
-/// The crash writers over a linked C library's `write(2, ...)`.
-priv fn push_linked_libc_stderr(mut out: str, link: str) {
-    push_ir_fn(mut out, "define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0", [
-        ("entry", ["%n = trunc i64 %len to i32", "%w = call i32 @write(i32 2, ptr %buf, i32 %n)", "ret void"]),
-    ])
-    out.push("define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {\nentry:\n  tail call void @__blood_rt_write_err(ptr %p, i64 %len)\n  ret void\n}\n")
-}
-
 /// `i128` multiplication, which no 32-bit compiler runtime library supplies.
-priv fn push_freestanding_multi3(mut out: str, link: str) {
+pub fn push_freestanding_multi3(mut out: str, link: str) {
     push_ir_fn(mut out, "define ${link}i128 @__multi3(i128 %a, i128 %b) #0", [
         ("entry", ["%alo = trunc i128 %a to i64", "%ash = lshr i128 %a, 64", "%ahi = trunc i128 %ash to i64", "%blo = trunc i128 %b to i64", "%bsh = lshr i128 %b, 64", "%bhi = trunc i128 %bsh to i64", "%x0 = and i64 %alo, 4294967295", "%y0 = and i64 %blo, 4294967295", "%p00 = mul nuw i64 %y0, %x0", "%p00h = lshr i64 %p00, 32", "%p00l = and i64 %p00, 4294967295", "%x1 = lshr i64 %alo, 32", "%p10 = mul nuw i64 %y0, %x1", "%t1 = add nuw i64 %p00h, %p10", "%t1h = lshr i64 %t1, 32", "%t1l = and i64 %t1, 4294967295", "%y1 = lshr i64 %blo, 32", "%p01 = mul nuw i64 %y1, %x0", "%t2 = add nuw i64 %t1l, %p01", "%t2s = shl i64 %t2, 32", "%rlo = or i64 %t2s, %p00l", "%t2h = lshr i64 %t2, 32", "%p11 = mul nuw i64 %y1, %x1", "%zlo = zext i64 %rlo to i128", "%ab = mul i64 %ahi, %blo", "%ba = mul i64 %bhi, %alo", "%h0 = add i64 %p11, %ab", "%h1 = add i64 %h0, %ba", "%h2 = add i64 %h1, %t1h", "%rhi = add i64 %h2, %t2h", "%zhi = zext i64 %rhi to i128", "%shi = shl nuw i128 %zhi, 64", "%res = or i128 %shi, %zlo", "ret i128 %res"]),
     ])
 }
 
 priv fn push_freestanding_libc_primitives(mut out: str, link: str) {
+    push_freestanding_multi3(mut out, link)
     push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr nocapture readonly %src, i32 %n) #0", [
         ("entry", ["call void @llvm.memcpy.p0.p0.i32(ptr %dst, ptr %src, i32 %n, i1 false)", "ret ptr %dst"]),
     ])
@@ -676,25 +618,18 @@ priv fn push_freestanding_libc_stubs(mut out: str, link: str, write_stubs: Frees
     ])
 }
 
-priv fn push_freestanding_clock_stub(mut out: str, link: str) {
+priv fn push_freestanding_rtsys_stubs(mut out: str, link: str) {
     push_ir_fn(mut out, "define ${link}i32 @clock_gettime(i32 %clk, ptr %ts) #0", [
         ("entry", ["%has = icmp ne ptr %ts, null", "br i1 %has, label %fill, label %done"]),
         ("fill", ["store i64 0, ptr %ts, align 8", "%nsp = getelementptr inbounds i8, ptr %ts, i32 8", "store i64 0, ptr %nsp, align 8", "br label %done"]),
         ("done", ["ret i32 0"]),
     ])
-}
-
-/// Failing virtual-memory and loader entries: a freestanding image has neither.
-priv fn push_freestanding_os_stubs(mut out: str, link: str) {
     out.push("define ${link}i64 @mmap(i64 %h, i64 %b, i32 %p, i32 %f, i32 %fd, i64 %o) #0 {\nentry:\n  ret i64 -1\n}\n")
     out.push("define ${link}i32 @mprotect(i64 %a, i64 %b, i32 %p) #0 {\nentry:\n  ret i32 -1\n}\n")
     out.push("define ${link}i32 @munmap(i64 %a, i64 %b) #0 {\nentry:\n  ret i32 -1\n}\n")
     out.push("define ${link}i32 @madvise(i64 %a, i64 %b, i32 %adv) #0 {\nentry:\n  ret i32 0\n}\n")
     out.push("define ${link}i64 @dlsym(i64 %h, ptr nocapture readonly %name) #0 {\nentry:\n  ret i64 0\n}\n")
-}
-
-/// `_exit` as a trap, and the pthread and scheduler entries of an image that starts no thread.
-priv fn push_freestanding_thread_stubs(mut out: str, link: str) {
+    push_freestanding_libc_stubs(mut out, link, FreestandingWriteStubs.Included)
     out.push("define ${link}void @_exit(i32 %code) noreturn #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n")
     out.push("define ${link}i32 @pthread_create(ptr %t, ptr %a, ptr %s, ptr %arg) #0 {\nentry:\n  ret i32 11\n}\n")
     out.push("define ${link}i32 @pthread_join(ptr %t, ptr %r) #0 {\nentry:\n  ret i32 22\n}\n")

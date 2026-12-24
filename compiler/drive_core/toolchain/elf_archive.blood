@@ -157,6 +157,10 @@ pub fn elf_staticlib_prelink_argv(rsp: str, out: str, force_group_alloc: bool, p
     argv
 }
 
+/// Sends an ESP-IDF archive's own heap calls to the 16-byte-aligned wrappers in its runtime
+/// (`push_esp_alloc_wrappers`): ESP-IDF's `malloc` promises only 4, and Blood relies on 16.
+priv const ESP_ALLOC_WRAP_ARGS: [str; 3] = ["--wrap=malloc", "--wrap=calloc", "--wrap=realloc"];
+
 /// Whether `plan` carries ThinLTO or FullLTO bitcode that must be lowered to a native ELF
 /// relocatable object with `ld.lld -r` before archiving (or before GNU `ld -r`).
 priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
@@ -333,7 +337,9 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
             let Option.Some(ld_tool) = ld_opt else {
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF linker" }
             }
-            elf_run_tool("prelink ${plan.out_path}", ld_tool.path, elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm))?
+            let argv = elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm)
+            if plan.target.is_esp_idf() { for w in ESP_ALLOC_WRAP_ARGS { argv.push(w.clone()) } }
+            elf_run_tool("prelink ${plan.out_path}", ld_tool.path, argv)?
         }
         if localize {
             let Option.Some(oc) = oc_opt else {

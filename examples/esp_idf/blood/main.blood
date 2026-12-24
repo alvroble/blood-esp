@@ -27,4 +27,69 @@ pub fn checksum(data: [u8]) -> u64 {
 @export("blood_lerp")
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
+/// Builds text on the heap and copies it to `out`; the result is its full length in bytes.
+@export("blood_greet")
+pub fn greet(name: [u8], mut out: [u8]) -> u32 {
+    let who = std.bytes.to_str(name) ?? "?"
+    let text: str = "Hola, $who: ${who.len()} bytes"
+    let n = if text.len() < out.len { text.len() } else { out.len }
+    for i in 0..n { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+/// Sums the primes below `limit` with a sieve and a list that grows on the heap.
+@export("blood_prime_sum")
+pub fn prime_sum(limit: u32) -> u32 {
+    let composite: Vec<bool> = []
+    for _ in 0..limit { composite.push(false) }
+    let primes: Vec<u32> = []
+    for n in 2..limit {
+        if composite[n.to_u64()] { continue }
+        primes.push(n)
+        let m = n * n
+        while m < limit {
+            composite[m.to_u64()] = true
+            m += n
+        }
+    }
+    let total: u32 = 0
+    for p in primes { total += p }
+    total
+}
+
+/// Why [[parse_digits]] refused its text.
+enum ParseError { Empty, NotDigit { at: u64 } }
+
+fn parse_digits(text: [u8]) -> i32 fails { ParseError } {
+    if text.len == 0 { fail .Empty }
+    let n: i32 = 0
+    for i in 0..text.len {
+        if text[i] < 48 || text[i] > 57 { fail .NotDigit { at: i } }
+        n = n * 10 + (text[i] - 48).to_i32()
+    }
+    n
+}
+
+/// A handled error: C gets -1 for empty text and -2 - `at` for a byte that is not a digit.
+/// A number over `i32` is a bug in the caller, and traps.
+@export("blood_parse")
+pub fn parse(text: [u8]) -> i32 {
+    parse_digits(text) catch {
+        ParseError.Empty => -1
+        ParseError.NotDigit { at } => -2 - at.to_i32()
+    }
+}
+
+/// Reads `data[at]`, which traps past the end.
+@export("blood_at")
+pub fn at(data: [u8], at: u32) -> u32 { data[at.to_u64()].to_u32() }
+
+/// Asks the heap for `n` bytes, which traps when they are not there.
+@export("blood_reserve")
+pub fn reserve(n: u32) -> u32 {
+    let v: Vec<u8> = Vec.with_capacity(n.to_u64())
+    v.push(1)
+    v.len().to_u32()
+}
+
 pub fn main() {}
