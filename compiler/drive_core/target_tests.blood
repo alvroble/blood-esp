@@ -36,6 +36,7 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
         TargetSpecCase { target: ESP32C3, llvm_target: compiler.LlvmTarget.Riscv32Esp32C3, arch: compiler.TargetArch.Riscv32, os: compiler.TargetOsKind.EspIdf, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.EspIdf, short: "esp32c3", triple: "riscv32-esp32c3-none-elf" },
         TargetSpecCase { target: ESP32P4, llvm_target: compiler.LlvmTarget.Riscv32Esp32P4, arch: compiler.TargetArch.Riscv32, os: compiler.TargetOsKind.EspIdf, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.EspIdf, short: "esp32p4", triple: "riscv32-esp32p4-none-elf" },
+        TargetSpecCase { target: ESP32S3, llvm_target: compiler.LlvmTarget.XtensaEsp32S3, arch: compiler.TargetArch.Xtensa, os: compiler.TargetOsKind.EspIdf, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.EspIdf, short: "esp32s3", triple: "xtensa-esp32s3-none-elf" },
     ]
 }
 
@@ -412,7 +413,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all 23 canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -424,7 +425,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 22
+    assert all.len() == 23
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti

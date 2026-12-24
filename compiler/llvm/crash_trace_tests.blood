@@ -56,8 +56,8 @@ priv fn crash_layouts_eq(a: CrashTargetLayout, b: CrashTargetLayout) -> bool {
         && a.map_anon == b.map_anon && a.ss_disable == b.ss_disable
 }
 
-test "posix_crash_target_layout covers all 20 targets exhaustively with valid POSIX bounds" {
-    assert TARGET_PROFILES.len == 20u64
+test "posix_crash_target_layout covers all 21 targets exhaustively with valid POSIX bounds" {
+    assert TARGET_PROFILES.len == 21u64
     let apple_ref = crash_target_layout(LlvmTarget.Aarch64MacOs)
     let posix_count: u64 = 0u64
     let apple_count: u64 = 0u64
@@ -65,7 +65,7 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
     for i in 0..TARGET_PROFILES.len {
         let t = TARGET_PROFILES[i].target
         let flat = crash_target_layout(t)
-        let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else if target_is_esp_idf(t) { 2u64 } else { 1u64 }
+        let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else if t == LlvmTarget.XtensaEsp32S3 { 3u64 } else if target_is_esp_idf(t) { 2u64 } else { 1u64 }
         assert flat.ret_sub == want_ret_sub
         if target_is_windows(t) || !target_has_process(t) {
             assert posix_crash_target_layout(t) is .None
@@ -85,7 +85,7 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
             posix_count += 1u64
         }
     }
-    assert posix_count == 14u64 && apple_count == 10u64 && non_posix_count == 6u64
+    assert posix_count == 14u64 && apple_count == 10u64 && non_posix_count == 7u64
 }
 
 test "unit_rt_ir emits async-signal-safe crash unwinder for Linux and macOS and omits ctors in library mode" {

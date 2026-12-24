@@ -58,6 +58,8 @@ pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { targe
 pub const ESP32C3: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Esp32C3, env: compiler.ParsedEnv.EspIdf } }
 /// ESP32-P4 under ESP-IDF (RV32IMAFC, single-precision float): a static archive like `ESP32C3`.
 pub const ESP32P4: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Riscv32Esp32P4, env: compiler.ParsedEnv.EspIdf } }
+/// ESP32-S3 under ESP-IDF (Xtensa LX7, single-precision float): a static archive like `ESP32C3`.
+pub const ESP32S3: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.XtensaEsp32S3, env: compiler.ParsedEnv.EspIdf } }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)

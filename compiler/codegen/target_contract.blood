@@ -1,13 +1,13 @@
 /// Closed target identity and declarative runtime contract over `TARGET_PROFILES`.
 ///
-/// While `LlvmTarget` indexes the 20 machine-layout rows of `TARGET_PROFILES` and `ParsedTarget`
-/// pairs one with a `ParsedEnv`, `TargetId` enumerates the 22 supported `(LlvmTarget, ParsedEnv)`
+/// While `LlvmTarget` indexes the 21 machine-layout rows of `TARGET_PROFILES` and `ParsedTarget`
+/// pairs one with a `ParsedEnv`, `TargetId` enumerates the 23 supported `(LlvmTarget, ParsedEnv)`
 /// pairs directly (separating Linux GNU from Linux musl while leaving unsupported combinations
 /// unrepresentable). Every `TargetSpec` couples its `TargetProfile` with a closed `TargetRuntime`
 /// sum type and `Fp16Mode`, using pure `Copy` values and zero-allocation lookups.
 namespace compiler;
 
-/// Closed identifier for each of Blood's 22 supported `(LlvmTarget, ParsedEnv)` targets.
+/// Closed identifier for each of Blood's 23 supported `(LlvmTarget, ParsedEnv)` targets.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetId {
     Aarch64MacOs,
@@ -32,6 +32,7 @@ pub enum TargetId {
     Aarch64Android,
     Riscv32Esp32C3,
     Riscv32Esp32P4,
+    XtensaEsp32S3,
 }
 
 /// The C library family providing POSIX runtime symbols.
@@ -154,8 +155,8 @@ priv fn windows_spec(id: TargetId, target: LlvmTarget) -> TargetSpec {
     }
 }
 
-/// Declarative table of all 22 supported target specifications, projected from `TARGET_PROFILES`.
-pub const TARGET_SPECS: [TargetSpec; 22] = [
+/// Declarative table of all 23 supported target specifications, projected from `TARGET_PROFILES`.
+pub const TARGET_SPECS: [TargetSpec; 23] = [
     posix_spec(TargetId.Aarch64MacOs, LlvmTarget.Aarch64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64MacOs, LlvmTarget.X86_64MacOs, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.X86_64LinuxGnu, LlvmTarget.X86_64Linux, PosixLibc.Gnu, TlsDialect.Default),
@@ -178,6 +179,7 @@ pub const TARGET_SPECS: [TargetSpec; 22] = [
     posix_spec(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, PosixLibc.Bionic, TlsDialect.Default),
     TargetSpec { id: TargetId.Riscv32Esp32C3, layout: target_profile(LlvmTarget.Riscv32Esp32C3), runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.Toolchain },
     TargetSpec { id: TargetId.Riscv32Esp32P4, layout: target_profile(LlvmTarget.Riscv32Esp32P4), runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.Toolchain },
+    TargetSpec { id: TargetId.XtensaEsp32S3, layout: target_profile(LlvmTarget.XtensaEsp32S3), runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.Toolchain },
 ]
 
 @budget(max_heap_allocs: 0)
@@ -205,6 +207,7 @@ priv fn target_id_index(id: TargetId) -> u64 {
         TargetId.Aarch64Android => 19u64,
         TargetId.Riscv32Esp32C3 => 20u64,
         TargetId.Riscv32Esp32P4 => 21u64,
+        TargetId.XtensaEsp32S3 => 22u64,
     }
 }
 
@@ -241,6 +244,7 @@ pub fn compiler.target_id_from_parsed(pt: ParsedTarget) -> Option<TargetId> {
         (LlvmTarget.Aarch64Android, ParsedEnv.Android) => .Some(TargetId.Aarch64Android),
         (LlvmTarget.Riscv32Esp32C3, ParsedEnv.EspIdf) => .Some(TargetId.Riscv32Esp32C3),
         (LlvmTarget.Riscv32Esp32P4, ParsedEnv.EspIdf) => .Some(TargetId.Riscv32Esp32P4),
+        (LlvmTarget.XtensaEsp32S3, ParsedEnv.EspIdf) => .Some(TargetId.XtensaEsp32S3),
         _ => .None,
     }
 }
@@ -278,6 +282,7 @@ pub fn compiler.target_spec_for_llvm(t: LlvmTarget) -> TargetSpec {
         LlvmTarget.Aarch64Android => TargetId.Aarch64Android,
         LlvmTarget.Riscv32Esp32C3 => TargetId.Riscv32Esp32C3,
         LlvmTarget.Riscv32Esp32P4 => TargetId.Riscv32Esp32P4,
+        LlvmTarget.XtensaEsp32S3 => TargetId.XtensaEsp32S3,
     }
     target_spec(id)
 }

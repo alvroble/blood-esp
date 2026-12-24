@@ -154,6 +154,7 @@ pub fn host_triple_of(host: compiler.LlvmTarget) -> str {
         .Aarch64Android => "aarch64-unknown-linux-android28",
         .Riscv32Esp32C3 => "riscv32-esp32c3-none-elf",
         .Riscv32Esp32P4 => "riscv32-esp32p4-none-elf",
+        .XtensaEsp32S3 => "xtensa-esp32s3-none-elf",
     }
 }
 

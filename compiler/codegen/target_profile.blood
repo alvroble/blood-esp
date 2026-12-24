@@ -1,4 +1,4 @@
-/// Single source of truth for Blood's twenty machine profiles.
+/// Single source of truth for Blood's twenty-one machine profiles.
 ///
 /// Every target fact lives once in `TARGET_PROFILES` using pure `copy enum` fields (zero `str`
 /// fields, zero heap allocation, `@budget(max_heap_allocs: 0)` lookup). Both `compiler` (LLVM
@@ -204,6 +204,7 @@ pub enum LlvmTarget {
     Aarch64Android,
     Riscv32Esp32C3,
     Riscv32Esp32P4,
+    XtensaEsp32S3,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -213,26 +214,29 @@ pub enum TargetArch {
     X86_64,
     Wasm32,
     Riscv32,
+    Xtensa,
 }
 
-/// The `-march=` and `-mabi=` a clang compile takes for an ESP-IDF target, or `None` elsewhere.
+/// The flags that fix the ISA and ABI of a clang compile for an ESP-IDF target; none elsewhere.
 /// ESP32-P4 states the base every silicon revision runs (`zcb`, `zcmt` and the Xesp extensions
 /// need 3.0 or later).
-pub fn compiler.esp_isa_flags(t: LlvmTarget) -> Option<(str, str)> {
+pub fn compiler.esp_isa_flags(t: LlvmTarget) -> Vec<str> {
     match t {
-        LlvmTarget.Riscv32Esp32C3 => .Some(("-march=rv32imc_zicsr_zifencei", "-mabi=ilp32")),
-        LlvmTarget.Riscv32Esp32P4 => .Some(("-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f")),
-        _ => .None,
+        LlvmTarget.Riscv32Esp32C3 => ["-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"],
+        LlvmTarget.Riscv32Esp32P4 => ["-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"],
+        LlvmTarget.XtensaEsp32S3 => ["-mcpu=esp32s3"],
+        _ => [],
     }
 }
 
-/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`, `riscv32`).
+/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`, `riscv32`, `xtensa`).
 pub fn TargetArch.llvm_name(a: TargetArch) -> str {
     match a {
         TargetArch.Aarch64 => "aarch64",
         TargetArch.X86_64 => "x86_64",
         TargetArch.Wasm32 => "wasm32",
         TargetArch.Riscv32 => "riscv32",
+        TargetArch.Xtensa => "xtensa",
     }
 }
 
@@ -375,14 +379,14 @@ priv fn wasm_profile(target: LlvmTarget, os: TargetOsKind, blame_section: BlameS
     TargetProfile { target, arch: TargetArch.Wasm32, os, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Wasm, weak_strategy: WeakStrategy.WasmWeak, blame_section, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
 }
 
-/// An Espressif RISC-V chip under ESP-IDF. Blame records stay in `.rodata` because ESP-IDF's
+/// An Espressif chip under ESP-IDF. Blame records stay in `.rodata` because ESP-IDF's
 /// linker script places only the sections it names, and newlib spells its errno address `__errno`
 /// as Bionic does.
-priv fn esp_riscv_profile(target: LlvmTarget, c_abi: CAbi) -> TargetProfile {
-    TargetProfile { target, arch: TargetArch.Riscv32, os: TargetOsKind.EspIdf, ptr_width: PtrWidth.B32, c_abi, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.BionicErrno, endian: Endian.Little }
+priv fn esp_profile(target: LlvmTarget, arch: TargetArch, c_abi: CAbi) -> TargetProfile {
+    TargetProfile { target, arch, os: TargetOsKind.EspIdf, ptr_width: PtrWidth.B32, c_abi, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.BionicErrno, endian: Endian.Little }
 }
 
-pub const TARGET_PROFILES: [TargetProfile; 20] = [
+pub const TARGET_PROFILES: [TargetProfile; 21] = [
     apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs),
     TargetProfile { target: LlvmTarget.X86_64MacOs, arch: TargetArch.X86_64, c_abi: CAbi.SysV64, ..apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs) },
     linux_profile(LlvmTarget.X86_64Linux, TargetArch.X86_64, CAbi.SysV64, CNarrowIntExt.SignZeroExt, CBoolExt.ZeroExt),
@@ -401,8 +405,9 @@ pub const TARGET_PROFILES: [TargetProfile; 20] = [
     apple_arm64_profile(LlvmTarget.Aarch64Watchos, TargetOsKind.WatchOs),
     apple_arm64_profile(LlvmTarget.Aarch64WatchosSimulator, TargetOsKind.WatchOsSimulator),
     TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
-    esp_riscv_profile(LlvmTarget.Riscv32Esp32C3, CAbi.Ilp32),
-    esp_riscv_profile(LlvmTarget.Riscv32Esp32P4, CAbi.Ilp32f),
+    esp_profile(LlvmTarget.Riscv32Esp32C3, TargetArch.Riscv32, CAbi.Ilp32),
+    esp_profile(LlvmTarget.Riscv32Esp32P4, TargetArch.Riscv32, CAbi.Ilp32f),
+    esp_profile(LlvmTarget.XtensaEsp32S3, TargetArch.Xtensa, CAbi.Xtensa),
 ]
 
 /// The zero-based index of `t` in `TARGET_PROFILES`.
@@ -429,6 +434,7 @@ priv fn target_profile_index(t: LlvmTarget) -> u64 {
         LlvmTarget.Aarch64Android => 17u64,
         LlvmTarget.Riscv32Esp32C3 => 18u64,
         LlvmTarget.Riscv32Esp32P4 => 19u64,
+        LlvmTarget.XtensaEsp32S3 => 20u64,
     }
 }
 
@@ -462,6 +468,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         // ISA and float ABI, so two chips never share one triple.
         LlvmTarget.Riscv32Esp32C3 => ("esp32c3", "riscv32-esp32c3-none-elf"),
         LlvmTarget.Riscv32Esp32P4 => ("esp32p4", "riscv32-esp32p4-none-elf"),
+        LlvmTarget.XtensaEsp32S3 => ("esp32s3", "xtensa-esp32s3-none-elf"),
     }
 }
 

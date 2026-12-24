@@ -32,7 +32,7 @@ export BLOOD_STD_STORE=/tmp/std-esp
 export BLOOD_CC=/path/to/esp-clang/bin/clang   # under ~/.espressif/tools/esp-clang/
 
 cd examples/esp_idf
-idf.py set-target esp32p4   # or esp32c3
+idf.py set-target esp32p4   # or esp32c3, esp32s3
 idf.py build
 ```
 

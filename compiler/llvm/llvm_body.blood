@@ -245,7 +245,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                         fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
                         inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
                     }
-                    .Wasm32 | .Riscv32 => ()
+                    .Wasm32 | .Riscv32 | .Xtensa => ()
                 }
                 let t = llvm_ty(m, mut e.memo, ty)
                 emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)

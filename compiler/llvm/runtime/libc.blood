@@ -92,6 +92,13 @@ pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
     }
 }
 
+/// The extension attribute a call may trust on a C function's result. GCC for Xtensa returns an
+/// `int8_t` zero-extended or sign-extended and its callers extend it again, so no promise holds there.
+pub fn c_ret_extension_for(t: LlvmTarget, s: BirScalar) -> str {
+    if s == BirScalar.I8 && target_profile(t).arch is .Xtensa { return "" }
+    c_extension_for(t, s)
+}
+
 /// Target-aware C ABI extension attribute for `_Bool` (`i1`), projected from `TARGET_PROFILES`:
 /// standard AAPCS64 (`Aarch64Linux`, `Aarch64Windows`) passes/returns plain `i1`; Darwin,
 /// x86-64 System V, Win64 (`X86_64Windows`), and WebAssembly emit `"zeroext"`.
@@ -154,13 +161,13 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     let ret: str = match sig.ret {
         CRet.Void => "void"
         CRet.Int { scalar } | CRet.Float { scalar } => {
-            let ext: str = c_extension_for(t, scalar);
+            let ext: str = c_ret_extension_for(t, scalar);
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.Handle { nullable: _ } | CRet.NullableCStr => "ptr"
         CRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(t, kind, signed)
-            let ext: str = c_extension_for(t, scalar);
+            let ext: str = c_ret_extension_for(t, scalar);
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.StructVal { def } => {

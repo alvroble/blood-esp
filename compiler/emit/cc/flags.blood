@@ -245,9 +245,8 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             if !out.contains(wf) { out.push(wf.clone()) }
         }
     }
-    if cc_parsed_target(target) is .Some(pt) && compiler.esp_isa_flags(pt.llvm_target()) is .Some((march, mabi)) {
-        out.push(march)
-        out.push(mabi)
+    if cc_parsed_target(target) is .Some(pt) {
+        for f in compiler.esp_isa_flags(pt.llvm_target()) { out.push(f.clone()) }
     }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)

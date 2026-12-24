@@ -30,6 +30,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
 | `esp32c3` | `riscv32-esp32c3-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU, no hardware yet |
 | `esp32p4` | `riscv32-esp32p4-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU and on an ESP32-P4 v1.0 board |
+| `esp32s3` | `xtensa-esp32s3-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU, no hardware yet |
 
 ## Other accepted spellings
 
@@ -41,7 +42,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 ## Notes
 
 - `staticlib` works only for arm64 Apple, Linux ELF (glibc/musl) and ESP-IDF targets.
-- ESP-IDF targets build one `staticlib` that an ESP-IDF project links ([`examples/esp_idf`](../examples/esp_idf)); set `BLOOD_CC` to Espressif's clang. `std` has no threads, files or clock there, and `esp32p4` refuses C records of up to 8 bytes that hold a float by value.
+- ESP-IDF targets build one `staticlib` that an ESP-IDF project links ([`examples/esp_idf`](../examples/esp_idf)); set `BLOOD_CC` to Espressif's clang. `std` has no threads, files or clock there, and `esp32p4` refuses C records of up to 8 bytes that hold a float by value. `esp32s3` refuses C records passed by value that its argument registers cannot hold whole; pass them by pointer. On Xtensa chips link the archive with `add_prebuilt_library(... REQUIRES esp_rom)`, as the example does.
 - On ESP-IDF a trap refuses one `@export` call, as in any native `staticlib`. Each FreeRTOS task that calls Blood gets its own state from the heap on its first call, and gives it back when it ends.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).

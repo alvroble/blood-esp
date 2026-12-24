@@ -490,14 +490,19 @@ pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
     else { STACK_PROBE_NATIVE_ATTRS }
 }
 
+/// Whether units for `t` keep no frame pointer. LLVM's Xtensa backend cannot compile a call with
+/// stack arguments in a function that has one ("Cannot scavenge register"), and Xtensa's register
+/// windows give backtraces without it.
+pub fn unit_frame_pointer_none(t: LlvmTarget) -> bool { target_profile(t).arch is TargetArch.Xtensa }
+
 /// `unit_attrs` with [[unit_stack_probe_attrs]] for `target` and optional `"target-cpu"` /
 /// `"target-features"` appended to `attributes #0`.
 /// Preserves `unit_attrs(u)` byte-for-byte when both fragments are empty (WebAssembly with empty `attrs`).
-pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, attrs: TargetCpuAttrs) -> str {
+pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, cpu: TargetCpuAttrs) -> str {
     let probe = unit_stack_probe_attrs(target)
-    let suffix = target_cpu_attr_suffix(attrs)
-    if probe == "" && suffix == "" { return unit_attrs(u) }
-    format_unit_attrs(u, "${probe}${suffix}")
+    let suffix = target_cpu_attr_suffix(cpu)
+    let attrs = if probe == "" && suffix == "" { unit_attrs(u) } else { format_unit_attrs(u, "${probe}${suffix}") }
+    if unit_frame_pointer_none(target) { std.text.replace(attrs, "\"frame-pointer\"=\"non-leaf\"", "\"frame-pointer\"=\"none\"") } else { attrs }
 }
 
 /// Target-specific `setjmp` / `longjmp` ABI facts (single source of truth):
@@ -542,8 +547,9 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             jmp_buf_ty: "[192 x i8]",
             jmp_buf_align: 8,
         }
-        // newlib spells the pair without the BSD underscore; its RISC-V `jmp_buf` is 304 bytes.
-        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
+        // newlib spells the pair without the BSD underscore; its RISC-V `jmp_buf` is 304 bytes
+        // and Xtensa's 68.
+        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => TargetSetjmpAbi {
             setjmp_sym: "setjmp",
             longjmp_sym: "longjmp",
             setjmp_decl: "declare i32 @setjmp(ptr) returns_twice nounwind",

@@ -604,7 +604,7 @@ test "runtime_decls_for_target emits hidden TLS for RtMode.Resident on Darwin an
 }
 
 test "the ESP-IDF runtime is the native one over newlib, with an aligned heap and newlib's setjmp" {
-    for target in [LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4] {
+    for target in [LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.XtensaEsp32S3] {
         let triple = target_profile(target).triple()
         assert cdylib_firewall(RtMode.Library, target) && !cdylib_firewall(RtMode.Program, target)
         let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?
@@ -621,5 +621,8 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap an
         for f in ["@blood_last_trap_code()", "@blood_last_trap_msg()", "@__wrap_malloc(i32 %n)", "@__wrap_calloc(i32 %count, i32 %size)", "@__wrap_realloc(ptr %old, i32 %n)", "@__multi3("] { assert ir.contains(f) }
         assert ir.contains("call i32 @posix_memalign(ptr %slot, i32 16, i32 %n)")
         assert target_setjmp_abi(target).setjmp_sym == "setjmp"
+        let xtensa = target is LlvmTarget.XtensaEsp32S3
+        assert ir.contains("define private ") != xtensa
+        assert ir.contains("\"frame-pointer\"=\"none\"") == xtensa
     }
 }

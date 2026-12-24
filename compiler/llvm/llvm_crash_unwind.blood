@@ -77,7 +77,8 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         | LlvmTarget.Wasm32Unknown
         | LlvmTarget.Wasm32Wasi
         | LlvmTarget.Riscv32Esp32C3
-        | LlvmTarget.Riscv32Esp32P4 => .None
+        | LlvmTarget.Riscv32Esp32P4
+        | LlvmTarget.XtensaEsp32S3 => .None
     }
 }
 
@@ -102,6 +103,7 @@ pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
                 TargetArch.X86_64 | TargetArch.Wasm32 => 1
                 // A compressed `c.jalr` is the shortest call.
                 TargetArch.Riscv32 => 2
+                TargetArch.Xtensa => 3
             }
             CrashTargetLayout {
                 sigbus: 0, sig_unblock: 0, sa_size: 0, sa_handler_off: 0, sa_flags_off: 0, sa_flags: 0,

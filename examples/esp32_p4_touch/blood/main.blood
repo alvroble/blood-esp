@@ -60,7 +60,7 @@ fn draw_title(mut app: App, title: str) {
     if app.title == title { return }
     let w = app.canvas.w
     let bar = app.paper.y
-    let scale = most(w / 144, 1)
+    let scale = most((w + 72) / 144, 1)
     fill_rect(mut app.canvas, Rect { x: 0, y: 0, w, h: bar }, BAR)
     draw_text(mut app.canvas, scale * 4, (bar - 7 * scale) / 2, scale, title, PAPER)
     app.title = title.clone()

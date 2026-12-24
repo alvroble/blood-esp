@@ -66,6 +66,7 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
             }
             rv32_agg(l)
         }
+        CAbi.Xtensa => xtensa_agg(l)
     }
 }
 
@@ -87,6 +88,27 @@ priv fn rv32_agg(l: TypeLayout) -> CAgg {
     }
     let ty: str = "i${8 * l.size}"
     CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs: l.size }
+}
+
+/// Xtensa windowed convention as GCC, which compiles ESP-IDF, implements it: a record of up to four
+/// 4-byte registers returns in them, a larger one through `sret`. As an argument a record is never
+/// behind a pointer; [[c_slots_abi]] refuses one that the six argument registers cannot hold
+/// whole. An array of words keeps LLVM from aligning a 4-aligned record to an even register.
+priv fn xtensa_agg(l: TypeLayout) -> CAgg {
+    if l.size == 0 { return zero_sized_agg(l) }
+    if l.size > 16 {
+        return CAgg { pass: CPass.Memory, ty: "ptr", ret: "ptr", arg: "ptr noalias nonnull align ${l.align}", size: l.size, align: l.align, regs: 0 }
+    }
+    let regs = (l.size + 3) / 4 * 4
+    let ty: str = if l.size <= 4 { "i${8 * l.size}" } else if l.align > 4 { "[${regs / 8} x i64]" } else { "[${regs / 4} x i32]" }
+    CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs: if l.size <= 4 { l.size } else { regs } }
+}
+
+/// The first of Xtensa's six argument registers after an argument of `words` registers (an even
+/// one first when `even`) that starts at `at`, or `None` when it does not fit and goes on the stack.
+priv fn xtensa_reg_after(at: u64, words: u64, even: bool) -> Option<u64> {
+    let from = if even && at % 2 == 1 { at + 1 } else { at }
+    if from + words <= 6 { .Some(from + words) } else { .None }
 }
 
 /// Whether flattening record `def` as the RISC-V hardware float convention does reaches a `float`
@@ -247,9 +269,10 @@ pub fn c_in_memory(a: CAgg) -> bool { a.pass is CPass.Memory || a.pass is CPass.
 /// What one C parameter takes from SysV64's argument registers, read left to right: `Gpr` integer
 /// registers (a pointer, an integer, a slice's two words), one `Sse` vector register (a float), a
 /// record `def` [[c_slots_abi]] classifies against what is left, or `Free`, a parameter that is no
-/// argument (an indirect call's function pointer).
+/// argument (an indirect call's function pointer). `Gpr64` and `Sse64` are an 8-byte integer and
+/// float: one register each on a 64-bit target, and an even pair on Xtensa.
 @derive(Copy)
-pub enum CSlot { Gpr { n: u64 }, Sse, Rec { def: u32 }, Free }
+pub enum CSlot { Gpr { n: u64 }, Gpr64, Sse, Sse64, Rec { def: u32 }, Free }
 
 /// One C signature's records as they cross: its result's classification, then each parameter's,
 /// `None` for a parameter that is no record.
@@ -275,10 +298,36 @@ pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Op
     if ret_agg is .Some(r) && c_in_memory(r) { gpr = 5 }
     gpr = if gpr > lead { gpr - lead } else { 0 }
     let out: Vec<Option<CAgg>> = Vec.new()
+    let xtensa = c_abi(t) is CAbi.Xtensa
+    // Xtensa's next free argument register: 6 once one argument went on the stack.
+    let at: u64 = lead + if ret_agg is .Some(r) && c_in_memory(r) { 1 } else { 0 }
     for s in slots {
+        if xtensa {
+            let (words, even): (u64, bool) = match s {
+                CSlot.Gpr { n } => (n, false)
+                CSlot.Sse => (1, false)
+                CSlot.Gpr64 | CSlot.Sse64 => (2, true)
+                CSlot.Free => { out.push(Option<CAgg>.None); continue }
+                CSlot.Rec { def } => {
+                    let a = c_aggregate_param(m, mut memo, t, def, hfa)?
+                    let words = (a.size + 3) / 4
+                    let even = a.align > 4
+                    if a.pass is CPass.Memory || xtensa_reg_after(at, words, even) is .None {
+                        fail BodyGap { reason: "C record `${c_agg_type_name(m, mut memo, def)?}` of ${a.size} bytes does not fit in the argument registers left, which is not supported on ESP32-S3 yet: pass it by pointer" }
+                    }
+                    out.push(Option.Some(a))
+                    at = xtensa_reg_after(at, words, even) ?? 6
+                    continue
+                }
+            }
+            at = xtensa_reg_after(at, words, even) ?? 6
+            out.push(Option<CAgg>.None)
+            continue
+        }
         match s {
             CSlot.Gpr { n } => { gpr = if gpr > n { gpr - n } else { 0 }; out.push(Option<CAgg>.None) }
-            CSlot.Sse => { if sse > 0 { sse = sse - 1 }; out.push(Option<CAgg>.None) }
+            CSlot.Gpr64 => { gpr = if gpr > 1 { gpr - 1 } else { 0 }; out.push(Option<CAgg>.None) }
+            CSlot.Sse | CSlot.Sse64 => { if sse > 0 { sse = sse - 1 }; out.push(Option<CAgg>.None) }
             CSlot.Free => out.push(Option<CAgg>.None)
             CSlot.Rec { def } => {
                 let a = c_aggregate_param(m, mut memo, t, def, hfa)?
@@ -298,7 +347,8 @@ pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Op
 /// The register slot one C parameter takes. A `ClassAddMethod` callback also passes its encoding.
 pub fn c_param_slot(cp: CParam, kind: FfiKind) -> CSlot {
     match cp {
-        CParam.Float { .. } => CSlot.Sse
+        CParam.Float { scalar } => if scalar_layout(scalar).size == 8 { CSlot.Sse64 } else { CSlot.Sse }
+        CParam.Int { scalar } if scalar_layout(scalar).size == 8 => CSlot.Gpr64
         CParam.StructVal { def } => CSlot.Rec { def }
         CParam.Slice { .. } | CParam.IoVecs => CSlot.Gpr { n: 2 }
         CParam.Callback { .. } => CSlot.Gpr { n: if kind is FfiKind.ClassAddMethod { 2 } else { 1 } }

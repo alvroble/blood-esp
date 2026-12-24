@@ -313,13 +313,14 @@ test "unit_stack_probe_attrs covers every LlvmTarget and lowers to real probes i
         LlvmTarget.Aarch64XrosSimulator, LlvmTarget.Aarch64Watchos,
         LlvmTarget.Aarch64WatchosSimulator, LlvmTarget.Aarch64Android,
         LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4,
+        LlvmTarget.XtensaEsp32S3,
     ]
     let want_warn = "\"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
     assert want_warn == "\"warn-stack-size\"=\"16777216\""
     for tgt in all {
         let frag = unit_stack_probe_attrs(tgt)
         match tgt {
-            LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => assert frag == ""
+            LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => assert frag == ""
             LlvmTarget.X86_64Windows | LlvmTarget.Aarch64Windows => assert frag == " \"stack-probe-size\"=\"4096\" ${want_warn}"
             _ => assert frag == " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" ${want_warn}"
         }
@@ -1254,8 +1255,8 @@ priv fn has_emit_row_text(rows: Vec<EmitRow>, key: str, want: str) -> bool {
     } else { false }
 }
 
-test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 20 targets" {
-    assert TARGET_PROFILES.len == 20u64
+test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 21 targets" {
+    assert TARGET_PROFILES.len == 21u64
     let common_c: Vec<str> = ["printf", "fflush", "_exit", "malloc", "free", "memcmp", "strcmp", "strtoll", "strtoull", "strtod"]
     let posix_c: Vec<str> = ["dprintf", "dup2", "posix_memalign"]
     let rebuilt: Vec<EmitRow> = Vec.with_capacity(23u64)

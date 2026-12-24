@@ -138,7 +138,7 @@ test "drive test_runner: static archives are not images, not shared, and reject 
     assert !link_is_shared(LinkKind.StaticLib)
     provide { std.os.Libc } {
         let plan = LinkPlan { objects: ["a.o"], out_path: "dist/liba.a", kind: LinkKind.StaticLib, target: MACOS_ARM64 }
-        for lt in [LINUX_X64, LINUX_ARM64, LINUX_X64_MUSL, LINUX_ARM64_MUSL, ESP32C3, ESP32P4] {
+        for lt in [LINUX_X64, LINUX_ARM64, LINUX_X64_MUSL, LINUX_ARM64_MUSL, ESP32C3, ESP32P4, ESP32S3] {
             let lp = LinkPlan { target: lt, ..plan.clone() }
             assert link_static_archive_unsupported(lp, LinkInputs {}) is Option.None
         }

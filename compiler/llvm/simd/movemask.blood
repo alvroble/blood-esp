@@ -63,7 +63,7 @@ priv fn target_is_le_neon(t: LlvmTarget) -> bool {
         | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => true
         LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Linux | LlvmTarget.X86_64Windows
         | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi
-        | LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => false
+        | LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => false
     }
 }
 

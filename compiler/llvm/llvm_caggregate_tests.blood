@@ -704,6 +704,46 @@ test "SysV classifies a record by the registers the whole signature has left: pa
     assert !extern_declaration(m, mut memo, LlvmTarget.Aarch64MacOs, ca_sig(8, 0, [s16], CRet.Void))?.contains("byval")
 }
 
+/// Whether Xtensa refuses `sig` for a record that its argument registers cannot hold.
+priv fn ca_xtensa_refuses(m: BirModule, mut memo: EmitMemo, sig: CSignature) -> bool {
+    try { extern_declaration(m, mut memo, LlvmTarget.XtensaEsp32S3, sig)?; false } catch { BodyGap { reason } => reason.contains("pass it by pointer") }
+}
+
+test "Xtensa returns up to four words in registers and refuses a record argument that six registers cannot hold" {
+    let m = ca_module()
+    let shapes = ca_shapes(mut m)
+    for (name, want) in [
+        ("S1", "scalar i8 | i8 | i8"), ("S4", "scalar i32 | i32 | i32"),
+        ("S8", "scalar [2 x i32] | [2 x i32] | [2 x i32]"), ("S12", "scalar [3 x i32] | [3 x i32] | [3 x i32]"),
+        ("F2", "scalar [2 x i32] | [2 x i32] | [2 x i32]"), ("U64F32", "scalar [2 x i64] | [2 x i64] | [2 x i64]"),
+        ("Big24", "memory ptr | ptr | ptr noalias nonnull align 8"),
+    ] {
+        assert ca_class(m, CAbi.Xtensa, ca_def(shapes, name), PtrWidth.B32) == want
+    }
+    let memo: EmitMemo = emit_memo_at(m, PtrWidth.B32)
+    let s16 = CParam.StructVal { def: ca_def(shapes, "S16") }
+    let wide = CParam.StructVal { def: ca_def(shapes, "U64F32") }
+    let int = CParam.Int { scalar: BirScalar.U32 }
+    assert !ca_xtensa_refuses(m, mut memo, ca_sig(1, 0, [s16], CRet.Void))
+    assert ca_xtensa_refuses(m, mut memo, ca_sig(1, 1, [s16], CRet.Void))
+    // An 8-aligned record starts at an even register, and an `sret` pointer takes the first one.
+    assert !ca_xtensa_refuses(m, mut memo, ca_sig(0, 0, [int, wide], CRet.Void))
+    assert ca_xtensa_refuses(m, mut memo, ca_sig(0, 0, [int, int, int, wide], CRet.Void))
+    let big = CParam.StructVal { def: ca_def(shapes, "Big24") }
+    assert ca_xtensa_refuses(m, mut memo, ca_sig(0, 0, [big], CRet.Void))
+    assert ca_xtensa_refuses(m, mut memo, ca_sig(0, 0, [int, int, s16], CRet.StructVal { def: ca_def(shapes, "Big24") }))
+}
+
+test "a call never trusts how Xtensa's GCC extends an int8_t result" {
+    let m = ca_module()
+    let memo: EmitMemo = emit_memo_at(m, PtrWidth.B32)
+    let sig = ca_sig(0, 0, [CParam.Int { scalar: BirScalar.I8 }], CRet.Int { scalar: BirScalar.I8 })
+    let s3 = extern_declaration(m, mut memo, LlvmTarget.XtensaEsp32S3, sig)?
+    assert s3.contains("declare i8 @f(i8 signext")
+    assert extern_declaration(m, mut memo, LlvmTarget.Riscv32Esp32C3, sig)?.contains("declare signext i8 @f(i8 signext")
+    assert c_ret_extension_for(LlvmTarget.XtensaEsp32S3, BirScalar.I16) == "signext"
+}
+
 test "a zero-sized C record is no argument and no result, never an i0" {
     let m = ca_module()
     let zero_ty = m.types.len().to_u32()

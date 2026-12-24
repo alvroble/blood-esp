@@ -1388,7 +1388,10 @@ pub fn export_c_abi(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, plan: 
     let slots: Vec<CSlot> = Vec.new()
     for p in plan.params {
         slots.push(match p {
-            ExportParam.Scalar { scalar } => if scalar_row(scalar).float { CSlot.Sse } else { CSlot.Gpr { n: 1 } }
+            ExportParam.Scalar { scalar } => {
+                let wide = scalar_layout(scalar).size == 8
+                if scalar_row(scalar).float { if wide { CSlot.Sse64 } else { CSlot.Sse } } else if wide { CSlot.Gpr64 } else { CSlot.Gpr { n: 1 } }
+            }
             ExportParam.StructVal { def, .. } => CSlot.Rec { def }
             ExportParam.Slice { .. } => CSlot.Gpr { n: 2 }
             ExportParam.Bool | ExportParam.ScalarPtr { .. } | ExportParam.BoolPtr | ExportParam.EnumTag { .. }

@@ -13,6 +13,8 @@ pub enum CAbi {
     Ilp32,
     /// RISC-V RV32 with `float` arguments in FP registers (ESP32-P4).
     Ilp32f,
+    /// Xtensa's windowed ABI: six argument registers, and a record whole in them or in memory.
+    Xtensa,
 }
 
 /// The C ABI a target crosses calls under, projected directly from `TARGET_PROFILES`.
@@ -22,7 +24,7 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
 }
 
 /// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32 and RV32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 | CAbi.Ilp32 | CAbi.Ilp32f { PtrWidth.B32 } else { PtrWidth.B64 } }
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 | CAbi.Ilp32 | CAbi.Ilp32f | CAbi.Xtensa { PtrWidth.B32 } else { PtrWidth.B64 } }
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
@@ -33,6 +35,7 @@ pub fn c_abi_name(a: CAbi) -> str {
         CAbi.Wasm32 => "Wasm32"
         CAbi.Ilp32 => "Ilp32"
         CAbi.Ilp32f => "Ilp32f"
+        CAbi.Xtensa => "Xtensa"
     }
 }
 

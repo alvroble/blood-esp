@@ -709,7 +709,8 @@ priv fn tramp_pow2_alloc_bytes(bytes: u64) -> Option<u64> {
 /// Exact LLVM `DataLayout::getTypeAllocSize` in bytes for a register-passed [[CAgg]] carrier `a.ty`.
 priv fn tramp_carrier_alloc_size(a: CAgg, ptr_sz: u64) -> u64 fails { BodyGap } {
     match a.pass {
-        CPass.Hfa | CPass.Scalar => a.size
+        CPass.Hfa => a.size
+        CPass.Scalar => if a.regs > a.size { a.regs } else { a.size }
         CPass.Word => 8u64
         CPass.Wide | CPass.Pair => 16u64
         CPass.Eightbytes => {
