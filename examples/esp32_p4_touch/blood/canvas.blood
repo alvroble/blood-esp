@@ -1,0 +1,81 @@
+/// Pictures in memory, as the panel wants them: RGB565, row by row.
+namespace paint
+
+/// A picture and the band of rows that changed since it was last sent to the panel.
+struct Canvas {
+    w: i32
+    h: i32
+    px: Vec<u16>
+    top: i32
+    bottom: i32
+}
+
+/// A rectangle: `x`, `y` is its top left corner.
+@derive(Copy)
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+
+fn least(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+fn most(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// A canvas filled with `color`, all of it still to be sent.
+fn new_canvas(w: i32, h: i32, color: u16) -> Canvas {
+    Canvas { w, h, px: Vec.filled((w * h).to_u64(), color), top: 0, bottom: h }
+}
+
+/// Marks rows `top` to `bottom` (not included) as changed.
+fn touch_rows(mut c: Canvas, top: i32, bottom: i32) {
+    c.top = least(c.top, most(top, 0))
+    c.bottom = most(c.bottom, least(bottom, c.h))
+}
+
+/// Fills the part of `r` that is inside the canvas.
+fn fill_rect(mut c: Canvas, r: Rect, color: u16) {
+    let x0 = most(r.x, 0)
+    let x1 = least(r.x + r.w, c.w)
+    let y0 = most(r.y, 0)
+    let y1 = least(r.y + r.h, c.h)
+    if x0 >= x1 || y0 >= y1 { return }
+    for y in y0..y1 {
+        let row = y * c.w
+        for x in x0..x1 { c.px[(row + x).to_u64()] = color }
+    }
+    touch_rows(mut c, y0, y1)
+}
+
+/// Fills a disc, but only where it falls in `clip`.
+fn fill_disc(mut c: Canvas, clip: Rect, cx: i32, cy: i32, radius: i32, color: u16) {
+    for dy in -radius..radius + 1 {
+        let y = cy + dy
+        if y < clip.y || y >= clip.y + clip.h { continue }
+        let half: i32 = 0
+        while (half + 1) * (half + 1) + dy * dy <= radius * radius { half += 1 }
+        let x0 = most(cx - half, clip.x)
+        let x1 = least(cx + half + 1, clip.x + clip.w)
+        fill_rect(mut c, Rect { x: x0, y, w: x1 - x0, h: 1 }, color)
+    }
+}
+
+/// A thick line: discs from one end to the other, close enough to look solid.
+fn stroke(mut c: Canvas, clip: Rect, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, color: u16) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let far = most(most(dx, -dx), most(dy, -dy))
+    let steps = far / most(radius / 2, 1) + 1
+    for i in 0..steps + 1 {
+        fill_disc(mut c, clip, x0 + dx * i / steps, y0 + dy * i / steps, radius, color)
+    }
+}
+
+/// Writes `text` with each font dot `scale` pixels wide.
+fn draw_text(mut c: Canvas, x: i32, y: i32, scale: i32, text: str, color: u16) {
+    for i in 0..text.len() {
+        let columns = glyph(text.byte(i))
+        for col in 0..5i32 {
+            for row in 0..7i32 {
+                if (columns[col.to_u64()] >> row.to_u8()) & 1 == 0 { continue }
+                let left = x + (i.to_i32() * 6 + col) * scale
+                fill_rect(mut c, Rect { x: left, y: y + row * scale, w: scale, h: scale }, color)
+            }
+        }
+    }
+}

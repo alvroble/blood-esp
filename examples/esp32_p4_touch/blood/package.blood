@@ -1,0 +1,6 @@
+Package {
+    name: "paint"
+    version: "0.1.0"
+    entry: "paint.main"
+    ffi: Ffi { symbols: ["esp_lcd_*", "vTaskDelay", "paint_*"] }
+}

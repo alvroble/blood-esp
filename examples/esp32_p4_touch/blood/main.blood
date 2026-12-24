@@ -1,0 +1,193 @@
+/// A finger-painting app: Blood keeps the picture, sends it to the panel and reads the touch chip.
+namespace paint
+
+/// One finger, as ESP-IDF's `esp_lcd_touch_point_data_t` holds it. `track` stays the same for as
+/// long as that finger is down.
+@repr(C) @derive(Copy)
+struct Point { track: u8, x: u16, y: u16, strength: u16 }
+
+/// ESP-IDF's calls for any panel and any touch chip, and FreeRTOS's delay. A result of 0 is
+/// `ESP_OK`.
+extern service Board {
+    fn draw(panel: std.ffi.Ptr<u8>, x0: i32, y0: i32, x1: i32, y1: i32, @ptr px: [u16]) -> i32 = "esp_lcd_panel_draw_bitmap"
+    fn sense(touch: std.ffi.Ptr<u8>) -> i32 = "esp_lcd_touch_read_data"
+    fn fingers(touch: std.ffi.Ptr<u8>, @ptr mut points: [Point], mut count: u8, most: u8) -> i32 = "esp_lcd_touch_get_data"
+    fn sleep(ticks: u32) = "vTaskDelay"
+}
+
+const MOST_FINGERS: u8 = 5
+
+/// One failed read of the touch chip is skipped; this many in a row end the app.
+const MOST_FAILED_READS: u32 = 20
+
+/// The touch chip has nothing new on some reads, so a finger is up only after this many.
+const MISSES_TO_LIFT: u32 = 4
+
+const PAPER: u16 = 0xFFFF
+const BAR: u16 = 0x18E3
+const INK: [u16; 7] = [0x0000, 0xF800, 0xFD20, 0x07E0, 0x04FF, 0x801F, 0xFFFF]
+
+/// A finger on the glass, and where it was last seen.
+@derive(Copy)
+struct Finger { track: u8, x: i32, y: i32, misses: u32 }
+
+struct App {
+    canvas: Canvas
+    /// The part to paint on: between the title and the colors.
+    paper: Rect
+    /// The index in [[INK]] of the chosen color.
+    ink: i32
+    fingers: Vec<Finger>
+    title: str
+}
+
+fn new_app(w: i32, h: i32) -> App {
+    let bar = h / 8
+    let app = App {
+        canvas: new_canvas(w, h, PAPER)
+        paper: Rect { x: 0, y: bar, w, h: h - 2 * bar }
+        ink: 1
+        fingers: []
+        title: ""
+    }
+    draw_title(mut app, "BLOOD PAINT")
+    draw_inks(mut app)
+    app
+}
+
+/// Shows `title` at the top, if it is not there already.
+fn draw_title(mut app: App, title: str) {
+    if app.title == title { return }
+    let w = app.canvas.w
+    let bar = app.paper.y
+    let scale = most(w / 144, 1)
+    fill_rect(mut app.canvas, Rect { x: 0, y: 0, w, h: bar }, BAR)
+    draw_text(mut app.canvas, scale * 4, (bar - 7 * scale) / 2, scale, title, PAPER)
+    app.title = title.clone()
+}
+
+/// Draws the colors at the bottom, the chosen one larger, and `CLR` to clear the paper.
+fn draw_inks(mut app: App) {
+    let w = app.canvas.w
+    let cell = w / 8
+    let y = app.paper.y + app.paper.h
+    let bar = app.canvas.h - y
+    fill_rect(mut app.canvas, Rect { x: 0, y, w, h: bar }, BAR)
+    for i in 0..7i32 {
+        let gap = if i == app.ink { cell / 16 } else { cell / 4 }
+        fill_rect(mut app.canvas, Rect { x: i * cell + gap, y: y + gap, w: cell - 2 * gap, h: bar - 2 * gap }, INK[i.to_u64()])
+    }
+    let scale = most(cell / 24, 1)
+    draw_text(mut app.canvas, 7 * cell + (cell - 17 * scale) / 2, y + (bar - 7 * scale) / 2, scale, "CLR", PAPER)
+}
+
+/// Paints from `last` to `p`, or presses what is under a finger that just came down.
+fn feel(mut app: App, last: Option<Finger>, p: Point) {
+    let x = p.x.to_i32()
+    let y = p.y.to_i32()
+    if last is .None && y >= app.paper.y + app.paper.h {
+        let cell = least(x / (app.canvas.w / 8), 7)
+        if cell == 7 { fill_rect(mut app.canvas, app.paper, PAPER) } else { app.ink = cell }
+        draw_inks(mut app)
+        return
+    }
+    let x0 = match last { .Some(f) => f.x, .None => x }
+    let y0 = match last { .Some(f) => f.y, .None => y }
+    let ink = INK[app.ink.to_u64()]
+    stroke(mut app.canvas, app.paper, x0, y0, x, y, most(app.canvas.w / 90, 2), ink)
+}
+
+/// Takes one read of the touch chip.
+fn update(mut app: App, points: [Point]) {
+    let seen: Vec<Finger> = []
+    for p in points {
+        let last: Option<Finger> = .None
+        for f in app.fingers { if f.track == p.track { last = .Some(f) } }
+        feel(mut app, last, p)
+        seen.push(Finger { track: p.track, x: p.x.to_i32(), y: p.y.to_i32(), misses: 0 })
+    }
+    for f in app.fingers {
+        if seen.any({ s => s.track == f.track }) || f.misses + 1 >= MISSES_TO_LIFT { continue }
+        seen.push(Finger { track: f.track, x: f.x, y: f.y, misses: f.misses + 1 })
+    }
+    app.fingers = seen
+}
+
+/// Says at the top where the finger is, or how many there are.
+fn show_fingers(mut app: App) {
+    if app.fingers.len() == 1 {
+        draw_title(mut app, "X ${app.fingers[0].x} Y ${app.fingers[0].y}")
+    } else if app.fingers.len() > 1 {
+        draw_title(mut app, "${app.fingers.len()} FINGERS")
+    }
+}
+
+/// Sends the changed rows to the panel, and answers its error code.
+fn send(mut c: Canvas, panel: std.ffi.Ptr<u8>) -> i32 needs { Board } {
+    if c.top >= c.bottom { return 0 }
+    let from = (c.top * c.w).to_u64()
+    let to = (c.bottom * c.w).to_u64()
+    let err = Board.draw(panel, 0, c.top, c.w, c.bottom, c.px[from..to])
+    c.top = c.h
+    c.bottom = 0
+    err
+}
+
+/// Runs the app on a `w` by `h` panel for `frames` turns, or for good when `frames` is 0. It ends
+/// early with the driver's error code when the panel or the touch chip fails.
+@export("paint_run")
+pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frames: u32) -> i32 needs { Board } {
+    let app = new_app(w, h)
+    let points: [Point; 5] = [Point { track: 0, x: 0, y: 0, strength: 0 }; 5]
+    let failed: u32 = 0
+    let done: u32 = 0
+    while frames == 0 || done < frames {
+        let drawn = send(mut app.canvas, panel)
+        if drawn != 0 { return drawn }
+        Board.sleep(1)
+        let count: u8 = 0
+        let err = Board.sense(touch)
+        if err == 0 { err = Board.fingers(touch, mut points[..], mut count, MOST_FINGERS) }
+        failed = if err == 0 { 0 } else { failed + 1 }
+        if failed == MOST_FAILED_READS { return err }
+        update(mut app, points[0..count.to_u64()])
+        // The title goes in the next send: together they would span the rows in between.
+        let painted = send(mut app.canvas, panel)
+        if painted != 0 { return painted }
+        show_fingers(mut app)
+        if frames != 0 { done += 1 }
+    }
+    0
+}
+
+pub fn main() {}
+
+test "a stroke stays on the paper" {
+    let app = new_app(80, 80)
+    update(mut app, [Point { track: 1, x: 40, y: 12, strength: 1 }])
+    assert app.canvas.px[12 * 80 + 40] == INK[1]
+    assert app.canvas.px[9 * 80 + 40] == BAR
+}
+
+test "a finger that lifts starts a new stroke" {
+    let app = new_app(80, 80)
+    update(mut app, [Point { track: 1, x: 10, y: 40, strength: 1 }])
+    update(mut app, [])
+    update(mut app, [Point { track: 1, x: 30, y: 40, strength: 1 }])
+    assert app.canvas.px[40 * 80 + 20] == INK[1]
+    for _ in 0..4 { update(mut app, []) }
+    update(mut app, [Point { track: 1, x: 70, y: 40, strength: 1 }])
+    assert app.canvas.px[40 * 80 + 50] == PAPER
+}
+
+test "the bottom row picks a color and clears the paper" {
+    let app = new_app(80, 80)
+    update(mut app, [Point { track: 1, x: 35, y: 75, strength: 1 }])
+    assert app.ink == 3
+    for _ in 0..4 { update(mut app, []) }
+    update(mut app, [Point { track: 1, x: 40, y: 40, strength: 1 }])
+    assert app.canvas.px[40 * 80 + 40] == INK[3]
+    for _ in 0..4 { update(mut app, []) }
+    update(mut app, [Point { track: 1, x: 75, y: 75, strength: 1 }])
+    assert app.canvas.px[40 * 80 + 40] == PAPER
+}

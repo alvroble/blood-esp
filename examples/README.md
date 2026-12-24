@@ -28,6 +28,8 @@ its own build steps.
 |---|---|
 | [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
+| [`esp_idf/`](esp_idf/README.md) | Text, heap lists, errors and traps in an ESP-IDF app, called from C on ESP32-C3 and ESP32-P4 |
+| [`esp32_p4_touch/`](esp32_p4_touch/README.md) | A finger-painting app on an ESP32-P4 board's touch screen |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 
 CI does not build this folder. Use the steps in each README to try it.
