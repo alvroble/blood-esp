@@ -119,6 +119,15 @@ test "a closed glue definition names each global its writer used once, sorted, a
     assert d.body.ends_with("}\n") && !d.body.ends_with("}\n\n") && !d.looped
 }
 
+test "a looping glue definition is aligned to a cache line, but not on ESP-IDF" {
+    let memo = emit_memo(empty_module())
+    for target in [LlvmTarget.X86_64Linux, LlvmTarget.Riscv32Esp32P4, LlvmTarget.XtensaEsp32S3] {
+        let g = glue_out(target)
+        glue_fn(mut g, mut memo, IrGlueHead { sym: "egl_loop", params: [], looped: true }, [], "entry:\n  br label %entry\n}\n")
+        assert g.defs[0].looped == (target is LlvmTarget.X86_64Linux)
+    }
+}
+
 test "check_unit_shared_syms refuses a same-symbol different-body pair" {
     let a: str = "define linkonce_odr hidden void @__blood_drop_R_t_aa(ptr nonnull %p) nounwind {\nentry:\n  ret void\n}"
     let b: str = "define linkonce_odr hidden void @__blood_drop_R_t_aa(ptr nonnull %p) nounwind {\nentry:\n  ret i64 0\n}"
