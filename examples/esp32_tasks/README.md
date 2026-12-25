@@ -15,6 +15,19 @@ blood_tasks_config(0, 0, 0, -1);      // same number and stack, the caller's pri
 A `fork` over the limit waits its turn, so tasks that run for good need one place each. `fork`,
 locks and channels may block: do not use them in an interrupt.
 
+## Two cores
+
+`par_map` over two cores, against one core alone, on real boards:
+
+| Board | Times as fast |
+| --- | --- |
+| ESP32-P4 at 360 MHz | 1.93 |
+| ESP32-S3 at 160 MHz, 16 KB instruction cache (the default) | 1.32 |
+| ESP32-S3 at 160 MHz, 32 KB instruction cache | 1.65 |
+
+The ESP32-S3's cores slow each other down even in a C loop that touches no data, which gains 1.19
+times with the default cache. `CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y` costs 16 KB of internal RAM.
+
 ## Build it
 
 Build the compiler and its standard library, and set `BLOOD`, `BLOOD_STD_STORE` and `BLOOD_CC`, as in

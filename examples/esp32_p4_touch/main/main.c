@@ -86,6 +86,14 @@ static esp_err_t new_touch(esp_lcd_touch_handle_t *touch)
     return esp_lcd_touch_new_i2c_gt911(io, &config, touch);
 }
 
+// Blood calls this once, when the first picture is on the panel.
+void paint_ready(void)
+{
+    gpio_set_level(PIN_BACKLIGHT, 0);
+    ESP_LOGI(TAG, "BLOOD OK: first picture drawn, %u bytes free, largest block %u",
+             (unsigned)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
 void app_main(void)
 {
     // Keep the backlight off until there is a picture.
@@ -99,12 +107,6 @@ void app_main(void)
     ESP_ERROR_CHECK(new_touch(&touch));
     ESP_LOGI(TAG, "touch ready");
 
-    // One turn draws the first picture.
-    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_SIZE, LCD_SIZE, 1);
-    gpio_set_level(PIN_BACKLIGHT, 0);
-    if (err == 0 && blood_last_trap_code() == 0) {
-        ESP_LOGI(TAG, "BLOOD OK: first picture drawn, %u bytes free", (unsigned)esp_get_free_heap_size());
-        err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_SIZE, LCD_SIZE, 0);
-    }
+    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_SIZE, LCD_SIZE, 0);
     ESP_LOGE(TAG, "stopped: %s, trap %d: %s", esp_err_to_name(err), (int)blood_last_trap_code(), blood_last_trap_msg());
 }

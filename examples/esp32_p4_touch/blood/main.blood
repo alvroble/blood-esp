@@ -7,13 +7,14 @@ namespace paint
 @repr(C) @derive(Copy)
 struct Point { track: u8, x: u16, y: u16, strength: u16 }
 
-/// ESP-IDF's calls for any panel and any touch chip, and FreeRTOS's delay. A result of 0 is
-/// `ESP_OK`.
+/// ESP-IDF's calls for any panel and any touch chip, FreeRTOS's delay, and the C side's `paint_ready`,
+/// called once the first picture is on the panel. A result of 0 is `ESP_OK`.
 shareable extern service Board {
     fn draw(panel: std.ffi.Ptr<u8>, x0: i32, y0: i32, x1: i32, y1: i32, @ptr px: [u16]) -> i32 = "esp_lcd_panel_draw_bitmap"
     fn sense(touch: std.ffi.Ptr<u8>) -> i32 = "esp_lcd_touch_read_data"
     fn fingers(touch: std.ffi.Ptr<u8>, @ptr mut points: [Point], mut count: u8, most: u8) -> i32 = "esp_lcd_touch_get_data"
     fn sleep(ticks: u32) = "vTaskDelay"
+    fn ready() = "paint_ready"
 }
 
 const MOST_FINGERS: u8 = 5
@@ -158,6 +159,9 @@ fn read_touch(touch: std.ffi.Ptr<u8>, out: std.sync.Sink<Reading>) needs { Board
 /// Paints what `readings` brings for `frames` turns, or for good when `frames` is 0, and answers
 /// the first error code.
 fn paint(mut app: App, panel: std.ffi.Ptr<u8>, readings: std.sync.Channel<Reading>, frames: u32) -> i32 needs { Board } {
+    let first = send(mut app.canvas, panel)
+    if first != 0 { return first }
+    Board.ready()
     let done: u32 = 0
     while frames == 0 || done < frames {
         let drawn = send(mut app.canvas, panel)

@@ -7,8 +7,9 @@
 #include "taskdemo.h"
 
 #define TRAP_BOUNDS_CHECK 4
-// About two seconds of work on one core. Over five without a pause sets off the task watchdog.
-#define ROWS 600
+// Under two seconds of work on one ESP32-S3 core at 160 MHz. Over five without a pause sets off the
+// task watchdog.
+#define ROWS 160
 
 static int wrong;
 
