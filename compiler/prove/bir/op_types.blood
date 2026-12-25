@@ -286,7 +286,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                 }
                 _ => false
             }
-            req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || is_os_enum, compiler.VerifyRule.LoadType)?
+            req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || dt is compiler.BirTypeNode.Bool || is_os_enum, compiler.VerifyRule.LoadType)?
         }
         compiler.BirOp.RtSlicePtr { dst, src } => {
             req_rule(m.types[type_idx_rule(m, regs[src.to_u64()], compiler.VerifyRule.LoadType)?] is compiler.BirTypeNode.Slice, compiler.VerifyRule.LoadType)?

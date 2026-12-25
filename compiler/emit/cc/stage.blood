@@ -70,6 +70,7 @@ priv fn emit_stage_scan_unit(u: EmittedUnit, is_libllvm: bool, plan_level: i32) 
 priv fn emit_stage_jobs(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, pid: i32, nonce: u64, mut stage_dir: str, host_cache: Option<str>, backing_objs: Option<str>, write_ll: bool, pgo_use: bool, mut pgo_builder: PgoReportBuilder) -> CcStage needs { std.os.Libc } fails { EmitFault } {
     let n: u64 = plan.units.len()
     let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
+    let xtensa = compiler.target_profile(cc_identity_target(cfg.cc).parsed.target).arch is compiler.TargetArch.Xtensa
     let dir_ready: bool = false
     let bypass = cfg.remarks || cc_is_profile(cfg.cc)
     let backing_spec_opt: Option<BackingObjSpec> = if !bypass && !pgo_use && backing_objs is Option.Some { .. } {
@@ -172,8 +173,9 @@ priv fn emit_stage_jobs(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, pid: i32
             if !dir_ready { stage_dir = emit_make_stage_dir(objs_dir, pid, nonce)?; dir_ready = true }
             let path = "$stage_dir/${u.bytes_hex}.ll"
             try {
-                if libllvm_level_is_size(stage_level) {
-                    let patched = emit_ir_with_size_attr(u.ir, stage_level)
+                if libllvm_level_is_size(stage_level) || xtensa {
+                    let sized = emit_ir_with_size_attr(u.ir, stage_level)
+                    let patched = if xtensa { emit_ir_xtensa_stack(sized) } else { sized }
                     emit_write_exclusive(path, patched)?
                 } else {
                     emit_write_exclusive(path, u.ir)?

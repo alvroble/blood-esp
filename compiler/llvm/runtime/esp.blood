@@ -27,3 +27,180 @@ pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
         ("out", ["ret ptr %p"]),
     ])
 }
+
+/// How many worker tasks Blood keeps at most, and the stack of each, unless the program says so.
+/// The runtime itself takes 6 KB of that stack on RISC-V and 7 KB on Xtensa.
+priv const ESP_TASKS_MAX: u32 = 8
+priv const ESP_TASK_STACK_BYTES: u32 = 12288
+/// FreeRTOS's `tskNO_AFFINITY`: the task runs on whichever core is free.
+priv const ESP_ANY_CORE: i32 = 2147483647
+
+/// The waits, the clock and the tasks `std/rt/host.blood` asks for, over FreeRTOS and `esp_timer`.
+///
+/// A waiter is a record on its own stack: `next`, the address it waits on, whether a wake took it
+/// off the list, its binary semaphore, and 240 bytes for the semaphore itself (`StaticSemaphore_t`
+/// needs about 90). `@__blood_host_lock` is one of the C library's own locks, which ESP-IDF creates
+/// on first use as a FreeRTOS mutex with priority inheritance. A waiter compares the word under it
+/// and a wake walks the list under it, so no wake falls between the two. A waiter also takes it
+/// once more before its record goes away, since the waker may still hold the semaphore.
+///
+/// Every function here blocks or takes that lock, so none may be called from an interrupt.
+pub fn push_esp_host_runtime(mut out: str, link: str, target: LlvmTarget) {
+    for line in [
+        "declare void @_lock_acquire(ptr) nounwind",
+        "declare void @_lock_release(ptr) nounwind",
+        "declare ptr @xQueueGenericCreateStatic(i32, i32, ptr, ptr, i8 zeroext) nounwind",
+        "declare i32 @xQueueSemaphoreTake(ptr, i32) nounwind",
+        "declare i32 @xQueueGenericSend(ptr, ptr, i32, i32) nounwind",
+        "declare void @vQueueDelete(ptr) nounwind",
+        "declare i64 @esp_timer_get_time() nounwind",
+        "declare i32 @gettimeofday(ptr, ptr) nounwind",
+        "declare i32 @xTaskCreatePinnedToCore(ptr, ptr, i32, ptr, i32, ptr, i32) nounwind",
+        "declare i32 @uxTaskPriorityGet(ptr) nounwind",
+        "declare void @vTaskDelete(ptr) nounwind",
+        "declare void @vTaskDelay(i32) nounwind",
+        "@__blood_host_lock = internal global ptr null, align 4",
+        "@__blood_host_waiters = internal global ptr null, align 4",
+        // One FreeRTOS tick in microseconds, or 0 until a wait has measured it.
+        "@__blood_host_tick_us = internal global i32 0, align 4",
+        "@__blood_host_entry = internal global ptr null, align 4",
+        "@__blood_host_task_name = private constant [6 x i8] c\"blood\\00\"",
+        "@__blood_host_cfg_tasks = internal global i32 ${ESP_TASKS_MAX}, align 4",
+        "@__blood_host_cfg_stack = internal global i32 ${ESP_TASK_STACK_BYTES}, align 4",
+        "@__blood_host_cfg_priority = internal global i32 0, align 4",
+        "@__blood_host_cfg_core = internal global i32 ${ESP_ANY_CORE}, align 4",
+    ] { out.push("$line\n") }
+    // The tick rate is a project setting no function reports, so waits measure it: `n` ticks last
+    // between `n - 1` and `n` periods, and the smallest `elapsed / (n - 1)` seen never falls below a
+    // period. A wait can thus end early, never late by more than a tick, and its caller waits again.
+    push_ir_fn(mut out, "define ${link}i32 @__blood_host_wait(i64 %addr, i32 %expected, i64 %ns) #0", [
+        ("entry", [
+            "%w = alloca [64 x i32], align 8", "%a32 = trunc i64 %addr to i32", "%word = inttoptr i32 %a32 to ptr",
+            "%w_addr = getelementptr inbounds i8, ptr %w, i32 4", "%w_woken = getelementptr inbounds i8, ptr %w, i32 8",
+            "%w_sem = getelementptr inbounds i8, ptr %w, i32 12", "%w_buf = getelementptr inbounds i8, ptr %w, i32 16",
+            "store ptr null, ptr %w, align 4", "store i32 %a32, ptr %w_addr, align 4", "store i32 0, ptr %w_woken, align 4",
+            "%sem = call ptr @xQueueGenericCreateStatic(i32 1, i32 0, ptr null, ptr %w_buf, i8 zeroext 3)",
+            "store ptr %sem, ptr %w_sem, align 4",
+            "call void @_lock_acquire(ptr @__blood_host_lock)",
+            "%now = load atomic i32, ptr %word seq_cst, align 4", "%same = icmp eq i32 %now, %expected",
+            "br i1 %same, label %find_tail, label %changed",
+        ]),
+        ("changed", ["call void @_lock_release(ptr @__blood_host_lock)", "call void @vQueueDelete(ptr %sem)", "ret i32 2"]),
+        ("find_tail", [
+            "%slot = phi ptr [ @__blood_host_waiters, %entry ], [ %cur, %find_tail ]", "%cur = load ptr, ptr %slot, align 4",
+            "%at_tail = icmp eq ptr %cur, null", "br i1 %at_tail, label %link, label %find_tail",
+        ]),
+        ("link", [
+            "store ptr %w, ptr %slot, align 4", "call void @_lock_release(ptr @__blood_host_lock)",
+            "%forever = icmp eq i64 %ns, -1", "br i1 %forever, label %park, label %measure",
+        ]),
+        ("measure", [
+            "%us = udiv i64 %ns, 1000", "%tick = load atomic i32, ptr @__blood_host_tick_us monotonic, align 4",
+            "%known = icmp ne i32 %tick, 0", "br i1 %known, label %divide, label %probe",
+        ]),
+        ("divide", [
+            "%tick64 = zext i32 %tick to i64", "%q = udiv i64 %us, %tick64", "%q_lo = icmp ult i64 %q, 1",
+            "%q1 = select i1 %q_lo, i64 1, i64 %q", "%q_hi = icmp ugt i64 %q1, 1000000000",
+            "%q2 = select i1 %q_hi, i64 1000000000, i64 %q1", "%q32 = trunc i64 %q2 to i32", "br label %park",
+        ]),
+        ("probe", ["%long = icmp ugt i64 %us, 10000", "%p32 = select i1 %long, i32 2, i32 1", "br label %park"]),
+        ("park", [
+            "%ticks = phi i32 [ -1, %link ], [ %q32, %divide ], [ %p32, %probe ]", "%t0 = call i64 @esp_timer_get_time()",
+            "%took = call i32 @xQueueSemaphoreTake(ptr %sem, i32 %ticks)", "%t1 = call i64 @esp_timer_get_time()",
+            "call void @_lock_acquire(ptr @__blood_host_lock)", "%woken = load i32, ptr %w_woken, align 4",
+            "%listed = icmp eq i32 %woken, 0", "br i1 %listed, label %find_self, label %off_list",
+        ]),
+        ("find_self", [
+            "%s_slot = phi ptr [ @__blood_host_waiters, %park ], [ %s_cur, %find_self ]", "%s_cur = load ptr, ptr %s_slot, align 4",
+            "%is_self = icmp eq ptr %s_cur, %w", "br i1 %is_self, label %unlink, label %find_self",
+        ]),
+        ("unlink", ["%after = load ptr, ptr %w, align 4", "store ptr %after, ptr %s_slot, align 4", "br label %off_list"]),
+        ("off_list", [
+            "call void @_lock_release(ptr @__blood_host_lock)", "call void @vQueueDelete(ptr %sem)",
+            "%timed_out = icmp eq i32 %took, 0", "%several = icmp ugt i32 %ticks, 1", "%learn = and i1 %timed_out, %several",
+            "br i1 %learn, label %learned, label %done",
+        ]),
+        ("learned", [
+            "%spent = sub i64 %t1, %t0", "%gaps = add i32 %ticks, -1", "%gaps64 = zext i32 %gaps to i64",
+            "%per = udiv i64 %spent, %gaps64", "%per32 = trunc i64 %per to i32",
+            "%old = load atomic i32, ptr @__blood_host_tick_us monotonic, align 4", "%old_m1 = add i32 %old, -1",
+            "%per_m1 = add i32 %per32, -1", "%less = icmp ult i32 %per_m1, %old_m1", "br i1 %less, label %keep, label %done",
+        ]),
+        ("keep", ["store atomic i32 %per32, ptr @__blood_host_tick_us monotonic, align 4", "br label %done"]),
+        ("done", ["%rc = select i1 %listed, i32 2, i32 1", "ret i32 %rc"]),
+    ])
+    // Wakes the longest-waiting task parked on `%addr`, or every one of them.
+    push_ir_fn(mut out, "define ${link}void @__blood_host_wake(i64 %addr, i32 %all) #0", [
+        ("entry", ["%a32 = trunc i64 %addr to i32", "call void @_lock_acquire(ptr @__blood_host_lock)", "br label %next"]),
+        ("next", [
+            "%slot = phi ptr [ @__blood_host_waiters, %entry ], [ %w, %skip ], [ %slot, %more ]", "%w = load ptr, ptr %slot, align 4",
+            "%end = icmp eq ptr %w, null", "br i1 %end, label %done, label %look",
+        ]),
+        ("look", [
+            "%w_addr = getelementptr inbounds i8, ptr %w, i32 4", "%at = load i32, ptr %w_addr, align 4",
+            "%hit = icmp eq i32 %at, %a32", "br i1 %hit, label %wake, label %skip",
+        ]),
+        ("skip", ["br label %next"]),
+        ("wake", [
+            "%after = load ptr, ptr %w, align 4", "store ptr %after, ptr %slot, align 4",
+            "%w_woken = getelementptr inbounds i8, ptr %w, i32 8", "store i32 1, ptr %w_woken, align 4",
+            "%w_sem = getelementptr inbounds i8, ptr %w, i32 12", "%sem = load ptr, ptr %w_sem, align 4",
+            "%sent = call i32 @xQueueGenericSend(ptr %sem, ptr null, i32 0, i32 0)",
+            "%one = icmp eq i32 %all, 0", "br i1 %one, label %done, label %more",
+        ]),
+        ("more", ["br label %next"]),
+        ("done", ["call void @_lock_release(ptr @__blood_host_lock)", "ret void"]),
+    ])
+    // `struct timeval` is a 64-bit count of seconds, then a 32-bit count of microseconds.
+    push_ir_fn(mut out, "define ${link}i64 @__blood_host_clock_ns(i32 %clock) #0", [
+        ("entry", ["%tv = alloca [2 x i64], align 8", "%wall = icmp eq i32 %clock, 0", "br i1 %wall, label %epoch, label %boot"]),
+        ("epoch", [
+            "%rc = call i32 @gettimeofday(ptr %tv, ptr null)", "%sec = load i64, ptr %tv, align 8",
+            "%usec_p = getelementptr inbounds i8, ptr %tv, i32 8", "%usec32 = load i32, ptr %usec_p, align 8",
+            "%usec = sext i32 %usec32 to i64", "%sec_us = mul i64 %sec, 1000000", "%epoch_us = add i64 %sec_us, %usec", "br label %done",
+        ]),
+        ("boot", ["%boot_us = call i64 @esp_timer_get_time()", "br label %done"]),
+        ("done", ["%us = phi i64 [ %epoch_us, %epoch ], [ %boot_us, %boot ]", "%ns = mul i64 %us, 1000", "ret i64 %ns"]),
+    ])
+    // `std.sys.Clock.Live` asks WASI wherever there is no operating system. Clock 0 is the wall
+    // clock there too.
+    push_ir_fn(mut out, "define ${link}i32 @__wasi_clock_time_get(i32 %clock, i64 %precision, ptr %out) #0", [
+        ("entry", ["%ns = call i64 @__blood_host_clock_ns(i32 %clock)", "store i64 %ns, ptr %out, align 8", "ret i32 0"]),
+    ])
+    // Every worker has the one entry, so it needs no record of its own to carry it.
+    push_ir_fn(mut out, "define internal void @__blood_host_task(ptr %arg) #0", [
+        ("entry", ["%f = load atomic ptr, ptr @__blood_host_entry acquire, align 4", "%r = call ptr %f(ptr %arg)", "call void @vTaskDelete(ptr null)", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_host_spawn(i64 %fn, i64 %arg) #0", [
+        ("entry", [
+            "%e32 = trunc i64 %fn to i32", "%e = inttoptr i32 %e32 to ptr", "%a32 = trunc i64 %arg to i32", "%a = inttoptr i32 %a32 to ptr",
+            "store atomic ptr %e, ptr @__blood_host_entry release, align 4",
+            "%stack = load i32, ptr @__blood_host_cfg_stack, align 4", "%want = load i32, ptr @__blood_host_cfg_priority, align 4",
+            "%inherit = icmp eq i32 %want, 0", "br i1 %inherit, label %mine, label %create",
+        ]),
+        ("mine", ["%own = call i32 @uxTaskPriorityGet(ptr null)", "br label %create"]),
+        ("create", [
+            "%prio = phi i32 [ %want, %entry ], [ %own, %mine ]",
+            "%core = load i32, ptr @__blood_host_cfg_core, align 4",
+            "%ok = call i32 @xTaskCreatePinnedToCore(ptr @__blood_host_task, ptr @__blood_host_task_name, i32 %stack, ptr %a, i32 %prio, ptr null, i32 %core)",
+            "%made = icmp eq i32 %ok, 1", "%rc = zext i1 %made to i32", "ret i32 %rc",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_host_max_tasks() #0", [
+        ("entry", ["%n = load i32, ptr @__blood_host_cfg_tasks, align 4", "ret i32 %n"]),
+    ])
+    push_ir_fn(mut out, "define void @blood_tasks_config(i32 %tasks, i32 %stack, i32 %priority, i32 %core) #0", [
+        ("entry", [
+            "%old_tasks = load i32, ptr @__blood_host_cfg_tasks, align 4", "%keep_tasks = icmp eq i32 %tasks, 0",
+            "%new_tasks = select i1 %keep_tasks, i32 %old_tasks, i32 %tasks", "store i32 %new_tasks, ptr @__blood_host_cfg_tasks, align 4",
+            "%old_stack = load i32, ptr @__blood_host_cfg_stack, align 4", "%keep_stack = icmp eq i32 %stack, 0",
+            "%new_stack = select i1 %keep_stack, i32 %old_stack, i32 %stack", "store i32 %new_stack, ptr @__blood_host_cfg_stack, align 4",
+            "store i32 %priority, ptr @__blood_host_cfg_priority, align 4",
+            "%any = icmp slt i32 %core, 0", "%new_core = select i1 %any, i32 ${ESP_ANY_CORE}, i32 %core",
+            "store i32 %new_core, ptr @__blood_host_cfg_core, align 4", "ret void",
+        ]),
+    ])
+    let cores: u32 = if target is LlvmTarget.Riscv32Esp32C3 { 1 } else { 2 }
+    out.push("define ${link}i32 @__blood_host_cores() #0 {\nentry:\n  ret i32 ${cores}\n}\n")
+    out.push("define ${link}void @__blood_host_yield() #0 {\nentry:\n  call void @vTaskDelay(i32 1)\n  ret void\n}\n")
+}

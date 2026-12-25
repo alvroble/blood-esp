@@ -1,0 +1,74 @@
+/// What the runtime asks of a target that has an RTOS and no operating system ([[std.os.rtos]]): a
+/// place to wait and a clock. ESP-IDF targets answer over FreeRTOS
+/// (`compiler/llvm/runtime/esp.blood`).
+namespace std.rt;
+
+@target(os: "wasm")
+priv shareable extern service HostSys {
+    /// Parks while `*addr == expected`, for about `timeout_ns` at most. Answers `1` when a wake
+    /// ended the park and `2` when the caller must look again: the word had changed, or part of the
+    /// time is over.
+    fn wait(addr: u64, expected: u32, timeout_ns: u64) -> i32 = "__blood_host_wait";
+    /// Nanoseconds since the Unix epoch for `CLOCK_REALTIME`, since boot for any other `clock`.
+    fn clock_ns(clock: i32) -> i64 = "__blood_host_clock_ns";
+    /// Starts a task that calls `entry(arg)` and ends; `0` when there is no memory for its stack.
+    fn spawn(entry: u64, arg: u64) -> i32 = "__blood_host_spawn";
+    /// The most tasks the scheduler may keep at once.
+    fn max_tasks() -> u32 = "__blood_host_max_tasks";
+    fn cores() -> u32 = "__blood_host_cores";
+    /// Gives up the core for a tick, so tasks of a lower priority run too.
+    fn give_way() = "__blood_host_yield";
+    @c_symbol("blood_rt_pool_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// Whether another thread can run while this one waits: everywhere but on WASM.
+@inline
+pub fn std.rt.host_blocks() -> bool { std.os.target_os() != 3u8 || std.os.rtos() }
+
+/// One timed park on an RTOS. It may end early, so the caller measures
+/// the time left and parks again.
+priv fn host_wait_once(addr: u64, expected: u32, timeout_ns: u64) -> WaitOutcome {
+    if !std.os.rtos() { return .Unsupported }
+    match provide { HostSys } { HostSys.wait(addr, expected, timeout_ns) } {
+        1i32 => WaitOutcome.Woken,
+        2i32 => WaitOutcome.Retry,
+        _ => WaitOutcome.Unsupported,
+    }
+}
+
+/// `clock`'s reading on an RTOS, or `0` elsewhere.
+priv fn host_clock_ns(clock: i32) -> i64 {
+    if !std.os.rtos() { return 0i64 }
+    provide { HostSys } { HostSys.clock_ns(clock) }
+}
+
+/// The chip's cores, or `1` on WASM.
+priv fn host_cores() -> u64 {
+    if !std.os.rtos() { return 1u64 }
+    provide { HostSys } { HostSys.cores() }.to_u64()
+}
+
+/// How many worker tasks may live at once ([[blocking_cap_at]]), as the program configured it.
+priv fn host_max_tasks() -> u64 {
+    if !std.os.rtos() { return 1u64 }
+    provide { HostSys } { HostSys.max_tasks() }.to_u64()
+}
+
+/// Starts one worker task running [[pool_thread_entry]] with `arg`.
+priv fn host_spawn(arg: u64) -> bool {
+    if !std.os.rtos() { return false }
+    let entry: u64 = std.ffi.CFn.raw(provide { HostSys } { HostSys.entry() });
+    provide { HostSys } { HostSys.spawn(entry, arg) } != 0i32
+}
+
+pub fn host_yield() {
+    if std.os.rtos() { provide { HostSys } { HostSys.give_way() } }
+}
+
+/// `bytes` zeroed bytes for the pool page, or `0` when memory ran out.
+@overflow(trap)
+priv fn host_page_alloc(bytes: u64) -> u64 {
+    let page: u64 = block_fresh(bytes, 64u64);
+    if page != 0u64 { for wi: u64 in 0u64..(bytes >> 3u64) { rt_store_u64(page, wi << 3u64, 0u64) } }
+    page
+}

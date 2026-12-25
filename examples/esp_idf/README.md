@@ -16,8 +16,7 @@ An installed `blood` does not know these targets, so build the compiler and its 
 this checkout first. Run this at the repository root, before you set `BLOOD_CC`:
 
 ```sh
-blood build --dev blood.drive.main -o /tmp/blood-esp
-/tmp/blood-esp build --std-store /tmp/std-esp   # into a folder that does not exist yet
+sh tools/esp32-build.sh /tmp/blood-esp /tmp/std-esp   # the second must not exist yet
 ```
 
 A store works only with the `blood` that built it: rebuild both together. Without

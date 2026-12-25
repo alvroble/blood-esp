@@ -437,9 +437,23 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             init_value(mut out, mut fe, c, m, mut memo, val, ir_id("%csp_", n), CopyMode.Move)?
         }
         BirOp.Park { op: park_op, addr, expected } => {
-            if !target_has_process(c.target) { return }
+            if !target_has_process(c.target) && !target_is_esp_idf(c.target) { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
+            if target_is_esp_idf(c.target) {
+                match park_op {
+                    ParkOp.Wait => {
+                        push_c_decls(mut fe.traps.sites, ["__blood_host_wait"])
+                        let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
+                        emit_ir2(mut out, fe, "  %pkr_~n = call i32 @__blood_host_wait(i64 ~0, i32 ~1, i64 -1)\n", n, a, reg_ssa(fe, er))
+                    }
+                    ParkOp.WakeOne | ParkOp.WakeAll => {
+                        push_c_decls(mut fe.traps.sites, ["__blood_host_wake"])
+                        emit_ir2(mut out, fe, "  call void @__blood_host_wake(i64 ~0, i32 ~1)\n", n, a, if park_op is ParkOp.WakeAll { "1" } else { "0" })
+                    }
+                }
+                return
+            }
             if target_is_darwin(c.target) {
                 match park_op {
                     ParkOp.Wait => {

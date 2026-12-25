@@ -1,4 +1,5 @@
-/// A finger-painting app: Blood keeps the picture, sends it to the panel and reads the touch chip.
+/// A finger-painting app in two tasks: one reads the touch chip, the other keeps the picture and
+/// sends it to the panel. A channel joins them, so no read waits for the panel.
 namespace paint
 
 /// One finger, as ESP-IDF's `esp_lcd_touch_point_data_t` holds it. `track` stays the same for as
@@ -8,7 +9,7 @@ struct Point { track: u8, x: u16, y: u16, strength: u16 }
 
 /// ESP-IDF's calls for any panel and any touch chip, and FreeRTOS's delay. A result of 0 is
 /// `ESP_OK`.
-extern service Board {
+shareable extern service Board {
     fn draw(panel: std.ffi.Ptr<u8>, x0: i32, y0: i32, x1: i32, y1: i32, @ptr px: [u16]) -> i32 = "esp_lcd_panel_draw_bitmap"
     fn sense(touch: std.ffi.Ptr<u8>) -> i32 = "esp_lcd_touch_read_data"
     fn fingers(touch: std.ffi.Ptr<u8>, @ptr mut points: [Point], mut count: u8, most: u8) -> i32 = "esp_lcd_touch_get_data"
@@ -22,6 +23,13 @@ const MOST_FAILED_READS: u32 = 20
 
 /// The touch chip has nothing new on some reads, so a finger is up only after this many.
 const MISSES_TO_LIFT: u32 = 4
+
+/// The reads that wait while the panel is busy, before the reader waits too.
+const WAITING_READS: u64 = 32
+
+/// What one read of the touch chip found: `points[..count]`, or `err`, which ends the app.
+@derive(Copy)
+struct Reading { points: [Point; 5], count: u8, err: i32 }
 
 const PAPER: u16 = 0xFFFF
 const BAR: u16 = 0x18E3
@@ -133,24 +141,34 @@ fn send(mut c: Canvas, panel: std.ffi.Ptr<u8>) -> i32 needs { Board } {
     err
 }
 
-/// Runs the app on a `w` by `h` panel for `frames` turns, or for good when `frames` is 0. It ends
-/// early with the driver's error code when the panel or the touch chip fails.
-@export("paint_run")
-pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frames: u32) -> i32 needs { Board } {
-    let app = new_app(w, h)
-    let points: [Point; 5] = [Point { track: 0, x: 0, y: 0, strength: 0 }; 5]
+/// Reads the touch chip every tick into `out`, until `out` closes or the chip fails for good.
+fn read_touch(touch: std.ffi.Ptr<u8>, out: std.sync.Sink<Reading>) needs { Board } {
     let failed: u32 = 0
+    loop {
+        Board.sleep(1)
+        let r = Reading { points: [Point { track: 0, x: 0, y: 0, strength: 0 }; 5], count: 0, err: 0 }
+        let err = Board.sense(touch)
+        if err == 0 { err = Board.fingers(touch, mut r.points[..], mut r.count, MOST_FINGERS) }
+        failed = if err == 0 { 0 } else { failed + 1 }
+        if failed == MOST_FAILED_READS { r.err = err }
+        if out.send(r).is_err() || r.err != 0 { return }
+    }
+}
+
+/// Paints what `readings` brings for `frames` turns, or for good when `frames` is 0, and answers
+/// the first error code.
+fn paint(mut app: App, panel: std.ffi.Ptr<u8>, readings: std.sync.Channel<Reading>, frames: u32) -> i32 needs { Board } {
     let done: u32 = 0
     while frames == 0 || done < frames {
         let drawn = send(mut app.canvas, panel)
         if drawn != 0 { return drawn }
-        Board.sleep(1)
-        let count: u8 = 0
-        let err = Board.sense(touch)
-        if err == 0 { err = Board.fingers(touch, mut points[..], mut count, MOST_FINGERS) }
-        failed = if err == 0 { 0 } else { failed + 1 }
-        if failed == MOST_FAILED_READS { return err }
-        update(mut app, points[0..count.to_u64()])
+        let r = readings.recv() ?? return 0
+        // Everything read while the panel was busy goes into one picture.
+        loop {
+            if r.err != 0 { return r.err }
+            update(mut app, r.points[0..r.count.to_u64()])
+            r = match readings.try_recv() { .Ok(next) => next, .Err(_) => break }
+        }
         // The title goes in the next send: together they would span the rows in between.
         let painted = send(mut app.canvas, panel)
         if painted != 0 { return painted }
@@ -158,6 +176,27 @@ pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frame
         if frames != 0 { done += 1 }
     }
     0
+}
+
+/// Runs the app on a `w` by `h` panel for `frames` turns, or for good when `frames` is 0. It ends
+/// early with the driver's error code when the panel or the touch chip fails.
+@export("paint_run")
+pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frames: u32) -> i32 {
+    let app = new_app(w, h)
+    let readings: std.sync.Channel<Reading> = std.sync.Channel.new(WAITING_READS)
+    let out = readings.sink()
+    let err = provide { std.tasks.PoolTasks, Board } {
+        scope {
+            let reader = fork { read_touch(touch, out) }
+            let err = paint(mut app, panel, readings, frames)
+            std.sync.Channel.close(readings)
+            std.tasks.Task.join_ok(move reader)
+            err
+        }
+    }
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move readings)
+    err
 }
 
 pub fn main() {}

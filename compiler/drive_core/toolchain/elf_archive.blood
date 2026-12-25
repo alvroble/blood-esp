@@ -161,6 +161,10 @@ pub fn elf_staticlib_prelink_argv(rsp: str, out: str, force_group_alloc: bool, p
 /// (`push_esp_alloc_wrappers`): ESP-IDF's `malloc` promises only 4, and Blood relies on 16.
 priv const ESP_ALLOC_WRAP_ARGS: [str; 3] = ["--wrap=malloc", "--wrap=calloc", "--wrap=realloc"];
 
+/// The call that sets up the FreeRTOS tasks of an ESP-IDF archive (`push_esp_host_runtime`), kept
+/// global beside [[CDYLIB_HOST_HOOKS]].
+priv const ESP_TASKS_CONFIG_SYM: str = "blood_tasks_config";
+
 /// Whether `plan` carries ThinLTO or FullLTO bitcode that must be lowered to a native ELF
 /// relocatable object with `ld.lld -r` before archiving (or before GNU `ld -r`).
 priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
@@ -346,6 +350,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF objcopy" }
             }
             let exports: Vec<str> = plan.export_symbols.clone() ?? []
+            if plan.target.is_esp_idf() { exports.push(ESP_TASKS_CONFIG_SYM.clone()) }
             let keep_list = path_join_sep(stage_dir, "keep.list")
             let loc_obj = path_join_sep(stage_dir, "loc.o")
             write_rsp_exclusive(keep_list, elf_staticlib_keep_list(exports))?

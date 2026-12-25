@@ -21,7 +21,7 @@ priv fn prep_validate_target_os_dst(m: compiler.BirModule, f: compiler.BirFuncti
     let t = ty.to_u64()
     if t >= m.types.len() { fail PrepFault.InvalidLayout(ty) }
     match m.types[t] {
-        .Scalar { scalar: .U8 } => (),
+        .Scalar { scalar: .U8 } | .Bool => (),
         .Enum { def } => {
             let idx = compiler.enum_at(m, def) ?? fail PrepFault.InvalidLayout(ty)
             let variants = m.enums[idx.to_u64()].variants
@@ -30,7 +30,7 @@ priv fn prep_validate_target_os_dst(m: compiler.BirModule, f: compiler.BirFuncti
                 if v.fields.len() != 0u64 { fail PrepFault.InvalidLayout(ty) }
             }
         }
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Struct { .. }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Struct { .. }
         | compiler.BirTypeNode.Tuple { .. } | compiler.BirTypeNode.Array { .. } | compiler.BirTypeNode.Slice { .. }
         | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. }
         | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. }

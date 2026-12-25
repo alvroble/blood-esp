@@ -31,6 +31,11 @@ pub fn std.os.target() -> std.os.Os = @intrinsic("target_os_enum");
 /// `@target(os: ...)` reachability checks.
 pub fn std.os.target_os() -> u8 = @intrinsic("target_os");
 
+/// Whether this build targets ESP-IDF, where FreeRTOS runs the threads and there is no operating
+/// system: [[std.os.target]] answers `.Wasm` there too, since neither has files or processes. Folded
+/// at `Emit` as [[std.os.linux]] is; code that runs at compile time sees `false`.
+pub fn std.os.rtos() -> bool = @intrinsic("target_rtos");
+
 /// Maps a raw `std.os.target_os()` tag (`0` Linux, `1` macOS, `2` Windows, else WASM) to `std.os.Os`.
 priv fn os_from_tag(tag: u8) -> std.os.Os {
     match tag {

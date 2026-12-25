@@ -1,0 +1,2 @@
+# Blood formats text and guards each call on the caller's stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

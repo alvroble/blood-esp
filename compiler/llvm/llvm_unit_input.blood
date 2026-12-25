@@ -339,7 +339,7 @@ pub fn is_reserved_global_sym(raw: str) -> bool {
     let b1 = raw.byte(1)
     if b1 == 98 && raw.starts_with("@blood$$") { return false }
     if b1 == 113 && (raw.starts_with("@qfn_") || raw.starts_with("@qfnthunk_") || raw.starts_with("@qconst_")) { return false }
-    if b1 == 95 && raw.starts_with("@__blood_") { return false }
+    if b1 == 95 && raw.starts_with("@__blood_") { return raw.starts_with("@__blood_host_") }
     if b1 == 46 {
         if raw.starts_with("@.fn_") { return false }
         return raw.starts_with("@.str_") || raw.starts_with("@.fmt_") || raw.starts_with("@.chk_")

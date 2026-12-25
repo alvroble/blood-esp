@@ -197,19 +197,19 @@ priv fn write_ctx_restore_unwind(mut out: str, link: str, rt_mode: RtMode, targe
 
 /// `@__blood_active_scope` heads this thread's list of scopes still open, innermost first: each
 /// node is `[3 x i64]` (`{ prev, cancel cell address, live cell address }`), pushed at first fork
-/// and popped at exit by `std.tasks`. On 32-bit/Wasm32 targets (single-threaded) this runs inline.
-/// On 64-bit native targets it dispatches to `@blood_rt_scope_unwind`: `std/rt_sync.blood`'s
+/// and popped at exit by `std.tasks`. On Wasm32 (single-threaded) this runs inline.
+/// On native targets it dispatches to `@blood_rt_scope_unwind`: `std/rt_sync.blood`'s
 /// `@lang("scope_unwind")` strong definition overrides this weak single-threaded fallback whenever
 /// `std.tasks` is linked, keeping binaries without `std.tasks` small while multi-threaded ones
 /// drain deques/injectors/blocking queues and quiesce all workers in typechecked Blood code.
-/// The 64-bit wrapper suspends `@__blood_steps_left` to `-1` across `@blood_rt_scope_unwind` and
+/// The native wrapper suspends `@__blood_steps_left` to `-1` across `@blood_rt_scope_unwind` and
 /// restores the prior value on return (matching `@__blood_stack_cap_unwind`), so an exhausted step
 /// budget cannot re-trap inside `StepCount.Shared` runtime helpers before `@__blood_export_unwind`
 /// restores the popped frame's saved budget.
 priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
     let pal = ptr_bytes(target_ptr_width(target))
     let body = "  %sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)\n  br label %next\nnext:\n  %n = load ptr, ptr %sp, align $pal\n  %none = icmp eq ptr %n, null\n  %at_stop = icmp eq ptr %n, %stop\n  %halt = or i1 %none, %at_stop\n  br i1 %halt, label %done, label %cancel\ncancel:\n  %ncp = getelementptr inbounds [3 x i64], ptr %n, i64 0, i64 1\n  %ca_w = load i64, ptr %ncp, align 8\n  %ca = inttoptr i64 %ca_w to ptr\n  %ca_ok = icmp ne ptr %ca, null\n  br i1 %ca_ok, label %set_c, label %pop\nset_c:\n  store atomic i64 1, ptr %ca seq_cst, align 8\n  br label %pop\npop:\n  %prev_w = load i64, ptr %n, align 8\n  %prev = inttoptr i64 %prev_w to ptr\n  store ptr %prev, ptr %sp, align $pal\n  br label %next\ndone:\n  ret void\n}\n\n"
-    if target_is_wasm(target) || pal == 4u64 {
+    if target_is_wasm(target) {
         out.push("define ${link}void @__blood_scope_unwind(ptr %stop) cold noinline #0 {\nentry:\n$body")
         return
     }
@@ -265,8 +265,11 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
             out.push(DECL_FUTEX_WAKE_BY_ADDRESS_ALL_LINE)
             out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  %p = inttoptr i64 %a to ptr\n  call void @WakeByAddressAll(ptr %p)\n  ret void\n}\n\n")
         }
-        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => {
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
             out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
+        }
+        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 | LlvmTarget.XtensaEsp32S3 => {
+            out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  call void @__blood_host_wake(i64 %a, i32 1)\n  ret void\n}\n\n")
         }
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => push_futex_syscall_wake_all(mut out, "98")
         LlvmTarget.X86_64Linux => push_futex_syscall_wake_all(mut out, "202")

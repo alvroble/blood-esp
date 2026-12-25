@@ -1905,16 +1905,19 @@ pub layer std.tasks.Tasks.Deterministic: Tasks {
 /// [[std.rt.QUEUE_SOFT_CAP]] jobs already wait in that queue.
 /// Under the VM's fibers it runs as [[Tasks.Deterministic]] does. On single-threaded `wasm32`
 /// targets (`wasm32-unknown-unknown` and `wasm32-wasip1`) it runs inline with `width() == 1` and
-/// no OS threads. A program asks for it by name:
+/// no OS threads. On an RTOS ([[std.os.rtos]]) its forks run on `std.rt.OffPoolTasks` workers, one
+/// FreeRTOS task each and kept for the next fork, with no work stealing. A program asks for it by name:
 /// `provide { std.tasks.PoolTasks } { ... }` (gated by `.Scheduler` on external `Dep` edges and explicit `caps` ceilings).
 pub layer PoolTasks: Tasks {
     fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
-    fn scope_exit(frame: ScopeFrame) { if std.rt.fibers_active() { det_scope_exit(frame) } else { pool_scope_exit(frame) } }
+    fn scope_exit(frame: ScopeFrame) { if std.rt.fibers_active() { det_scope_exit(frame) } else if std.os.rtos() { blocking_scope_exit(frame) } else { pool_scope_exit(frame) } }
     fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
-    fn token(frame: ScopeFrame) -> CancelToken { make_cancel_token(cell_addr(frame.cancel_cell), scope_hub_deferred(frame)) }
+    fn token(frame: ScopeFrame) -> CancelToken { if std.os.rtos() { ScopeFrame.token(frame) } else { make_cancel_token(cell_addr(frame.cancel_cell), scope_hub_deferred(frame)) } }
     fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
         if std.rt.fibers_active() {
             det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job))
+        } else if std.os.rtos() {
+            det_task_done(scope_task_cancel_key(frame), blocking_fork_id(frame, job))
         } else {
             det_task_done(pool_task_cancel_key(frame), pool_fork_id(frame, job))
         }
@@ -1922,12 +1925,12 @@ pub layer PoolTasks: Tasks {
     fn join(task_id: u64, cell: TaskCell) {
         if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
     }
-    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Pool) } }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, if std.os.rtos() { .Blocking } else { .Pool }) } }
     fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
-    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) } }
-    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } } }
-    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
+    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { if std.os.rtos() { std.rt.host_yield() } else { std.rt.pool_yield_now() }; det_yield_rng(frame) } }
+    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else if std.os.rtos() { std.rt.blocking_width() } else { provide { std.os.Libc } { std.rt.pool_width() } } }
+    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else if std.os.rtos() { std.rt.blocking_limit() } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
 }
 /// A packed live word's child count (the high half tags a waiting thread, [[std.rt.pool_park_on]]).
 priv const POOL_LIVE_COUNT: u64 = 0xFFFF_FFFFu64
@@ -2206,7 +2209,7 @@ pub layer std.rt.OffPoolTasks: Tasks {
 }
 
 priv fn blocking_pool_page_loaded() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if !std.rt.host_blocks() { return 0u64 }
     std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
 }
 

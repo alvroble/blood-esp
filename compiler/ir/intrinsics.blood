@@ -254,6 +254,8 @@ pub enum IntrinsicId {
     /// trapping `bounds_check` when `mid > xs.len`). Appended after `BufPushWithinCap` so existing
     /// `IntrinsicId` wire ordinals stay unchanged.
     SliceSplitAtMut,
+    /// Whether the target runs under an RTOS that schedules threads without an operating system.
+    TargetRtos,
 }
 
 pub struct Row {
@@ -443,6 +445,7 @@ priv const ROW_STATE_ABI_HI: Row = Row { id: IntrinsicId.StateAbiHi, total: true
 priv const ROW_RT_SLICE_PTR: Row = Row { id: IntrinsicId.RtSlicePtr, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [Slot.AnyView], transient: true, caps: blood.Cap.Unsafe.bit(), types: [Want.Slice], ret: Want.Index }
 priv const ROW_RT_SLICE_MUT_AT: Row = Row { id: IntrinsicId.RtSliceMutAt, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [Slot.AnyView], caps: blood.Cap.Unsafe.bit(), types: [Want.Index], ret: Want.PlacedSlice }
 priv const ROW_TARGET_OS_ENUM: Row = Row { id: IntrinsicId.TargetOsEnum, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.TargetOsEnum }
+priv const ROW_TARGET_RTOS: Row = Row { id: IntrinsicId.TargetRtos, total: true, deterministic: true, result: Slot.Absent, args: [], target_abi: true, types: [], ret: Want.Bool }
 priv const ROW_SIMD_UDOT: Row = Row { id: IntrinsicId.SimdUdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
 priv const ROW_SIMD_SDOT: Row = Row { id: IntrinsicId.SimdSdot, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
 priv const ROW_SIMD_MADD: Row = Row { id: IntrinsicId.SimdMadd, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], types: [Want.SimdAny, Want.SimdAny], ret: Want.SimdAny }
@@ -484,7 +487,7 @@ priv const ROW_INTERRUPT_TAKE: Row = Row { id: IntrinsicId.InterruptTake, total:
 priv const ROW_BUF_PUSH_WITHIN_CAP: Row = Row { id: IntrinsicId.BufPushWithinCap, total: true, deterministic: false, result: Slot.Absent, args: [Slot.BufWrite, Slot.Elem], types: [Want.Buf, Want.Elem], ret: Want.ResultUnitT }
 priv const ROW_SLICE_SPLIT_AT_MUT: Row = Row { id: IntrinsicId.SliceSplitAtMut, total: false, deterministic: true, result: Slot.Absent, args: [Slot.AnyMut, Slot.AnyView], views_first: true, types: [Want.Slice, Want.Index], ret: Want.SlicePair }
 
-pub const ROWS: [Row; 169] = [
+pub const ROWS: [Row; 170] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -515,7 +518,7 @@ pub const ROWS: [Row; 169] = [
     ROW_SIMD_USDOT, ROW_SIMD_COMPRESS,
     ROW_UNWIND_BEGIN, ROW_UNWIND_END,
     ROW_CPU_HAS, ROW_INTERRUPT_TAKE,
-    ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT,
+    ROW_BUF_PUSH_WITHIN_CAP, ROW_SLICE_SPLIT_AT_MUT, ROW_TARGET_RTOS,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -533,11 +536,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 169] = {
-    let out = [0u64; 169]
+priv const ROW_META: [u64; 170] = {
+    let out = [0u64; 170]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..169 {
+    for k in 0..170 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -567,8 +570,8 @@ priv const ROW_META: [u64; 169] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-const ROW_IDS: [IntrinsicId; 169] = {
-    let out = [IntrinsicId.SizeOf; 169]
+const ROW_IDS: [IntrinsicId; 170] = {
+    let out = [IntrinsicId.SizeOf; 170]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -636,7 +639,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         IntrinsicId.CurrentTid => ROW_CURRENT_TID, IntrinsicId.TargetOs => ROW_TARGET_OS, IntrinsicId.TypeIdLo => ROW_TYPE_ID_LO,
         IntrinsicId.TypeIdHi => ROW_TYPE_ID_HI, IntrinsicId.StateAbiLo => ROW_STATE_ABI_LO, IntrinsicId.StateAbiHi => ROW_STATE_ABI_HI,
         IntrinsicId.RtSlicePtr => ROW_RT_SLICE_PTR, IntrinsicId.RtSliceMutAt => ROW_RT_SLICE_MUT_AT,
-        IntrinsicId.TargetOsEnum => ROW_TARGET_OS_ENUM, IntrinsicId.SimdUdot => ROW_SIMD_UDOT,
+        IntrinsicId.TargetOsEnum => ROW_TARGET_OS_ENUM, IntrinsicId.TargetRtos => ROW_TARGET_RTOS, IntrinsicId.SimdUdot => ROW_SIMD_UDOT,
         IntrinsicId.SimdSdot => ROW_SIMD_SDOT, IntrinsicId.SimdMadd => ROW_SIMD_MADD,
         IntrinsicId.SimdWidenU8 => ROW_SIMD_WIDEN_U8, IntrinsicId.SimdWidenI8 => ROW_SIMD_WIDEN_I8,
         IntrinsicId.ClmulU64 => ROW_CLMUL_U64,
@@ -755,6 +758,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "load_u64_le" => Option.Some(IntrinsicId.LoadU64Le), "rotate_left" => Option.Some(IntrinsicId.RotateLeft),
             "rt_load_u64" => Option.Some(IntrinsicId.RtLoadU64), "rt_store_u8" => Option.Some(IntrinsicId.RtStoreU8), "simd_alignr" => Option.Some(IntrinsicId.SimdAlignr), "simd_select" => Option.Some(IntrinsicId.SimdSelect),
             "rt_tls_addr" => Option.Some(IntrinsicId.RtTlsAddr), "current_tid" => Option.Some(IntrinsicId.CurrentTid),
+            "target_rtos" => Option.Some(IntrinsicId.TargetRtos),
             _ => Option.None
         },
         12 => match text {

@@ -11,46 +11,46 @@ pub const BLOCKING_MAX_IDLE: u64 = 16u64;
 pub const BLOCKING_DEFAULT_CAP: u64 = 64u64;
 /// Queued plus reserved jobs at which [[blocking_fork]] refuses with `.Overloaded` instead of parking.
 pub const BLOCKING_QUEUE_CAP: u64 = 1024u64;
-pub const BLOCKING_IDLE_NS: u64 = 5_000_000_000u64;
+pub const BLOCKING_IDLE_NS: u64 = if std.os.target_os() == 3u8 { 1_000_000_000u64 } else { 5_000_000_000u64 };
 pub const BLOCKING_ENTRY_ARG: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
-pub const BLK_LOCK_OFF: u64 = 17536u64;
-pub const BLK_WAKE_OFF: u64 = 17540u64;
-pub const BLK_OWNER_OFF: u64 = 17544u64;
-pub const BLK_HEAD_OFF: u64 = 17552u64;
-pub const BLK_TAIL_OFF: u64 = 17560u64;
-pub const BLK_TOTAL_OFF: u64 = 17568u64;
-pub const BLK_IDLE_OFF: u64 = 17576u64;
-pub const BLK_QUEUED_OFF: u64 = 17584u64;
-pub const BLK_SPAWN_FAIL_OFF: u64 = 17592u64;
+pub const BLK_LOCK_OFF: u64 = pool_off(17536u64);
+pub const BLK_WAKE_OFF: u64 = pool_off(17540u64);
+pub const BLK_OWNER_OFF: u64 = pool_off(17544u64);
+pub const BLK_HEAD_OFF: u64 = pool_off(17552u64);
+pub const BLK_TAIL_OFF: u64 = pool_off(17560u64);
+pub const BLK_TOTAL_OFF: u64 = pool_off(17568u64);
+pub const BLK_IDLE_OFF: u64 = pool_off(17576u64);
+pub const BLK_QUEUED_OFF: u64 = pool_off(17584u64);
+pub const BLK_SPAWN_FAIL_OFF: u64 = pool_off(17592u64);
 /// Monotonic non-zero enqueue generation (guarded by `BLK_LOCK_OFF`, same 128-byte line).
-pub const BLK_GEN_OFF: u64 = 17600u64;
+pub const BLK_GEN_OFF: u64 = pool_off(17600u64);
 /// Jobs admitted by [[blocking_reserve_at]] whose payload is still being copied, not yet linked
 /// (guarded by `BLK_LOCK_OFF`, same 128-byte line).
-pub const BLK_RESERVED_OFF: u64 = 17608u64;
+pub const BLK_RESERVED_OFF: u64 = pool_off(17608u64);
 /// Configured thread cap, `0` meaning `BLOCKING_DEFAULT_CAP` (written under `BLK_LOCK_OFF`).
-pub const BLK_CAP_OFF: u64 = 17616u64;
+pub const BLK_CAP_OFF: u64 = pool_off(17616u64);
 /// Cached shared OS-thread budget from [[total_os_threads_max]] (`0` until initialized or on a
 /// synthetic test page), shared between `PoolTasks` carriers and `std.rt.OffPoolTasks` threads.
-priv const BLK_BUDGET_OFF: u64 = 17624;
+priv const BLK_BUDGET_OFF: u64 = pool_off(17624);
 /// Atomic count of currently reserved detached OS threads across `PoolTasks` and `std.rt.OffPoolTasks`
 /// (slot 0 occupies the implicit `+ 1`), enforced via CAS before spawning against `BLK_BUDGET_OFF`.
-priv const BLK_BUDGET_USED_OFF: u64 = 17632;
+priv const BLK_BUDGET_USED_OFF: u64 = pool_off(17632);
 /// Workers owed to queued jobs after one failed to start or died before taking its job
 /// ([[blocking_spawn_fail_arm_locked]]), started once a unit is free and the retry is due
 /// (guarded by `BLK_LOCK_OFF`, read atomically as a fast-path filter before taking the lock).
-priv const BLK_SPAWN_DEFERRED_OFF: u64 = 17640;
+priv const BLK_SPAWN_DEFERRED_OFF: u64 = pool_off(17640);
 /// Earliest monotonic time (ns) a deferred blocking spawn may be retried after a worker failed to
 /// start or died before taking its job (`0`: any time), armed with `BLK_SPAWN_FAIL_OFF` by
 /// [[blocking_spawn_fail_arm_locked]] (written under `BLK_LOCK_OFF`, read atomically).
-priv const BLK_SPAWN_RETRY_NS_OFF: u64 = 17648;
+priv const BLK_SPAWN_RETRY_NS_OFF: u64 = pool_off(17648);
 /// Exponential backoff (ns) behind `BLK_SPAWN_RETRY_NS_OFF`, `0` again after a spawn succeeds.
-priv const BLK_SPAWN_BACKOFF_OFF: u64 = 17656;
-pub const BLK_WAITERS_OFF: u64 = 17664u64;
-pub const BLK_DONE_WAKE_OFF: u64 = 17668u64;
+priv const BLK_SPAWN_BACKOFF_OFF: u64 = pool_off(17656);
+pub const BLK_WAITERS_OFF: u64 = pool_off(17664u64);
+pub const BLK_DONE_WAKE_OFF: u64 = pool_off(17668u64);
 /// Advanced by every [[blocking_spawn_fail_arm_locked]] (guarded by `BLK_LOCK_OFF`): a creator
 /// that read it when reserving its worker resets the backoff only if no failure armed one since
 /// ([[blocking_finish_spawn_since]]), so a stale success never erases a newer backoff.
-priv const BLK_SPAWN_ARM_GEN_OFF: u64 = 17672;
+priv const BLK_SPAWN_ARM_GEN_OFF: u64 = pool_off(17672);
 
 /// Heap FIFO node for `std.rt.OffPoolTasks`: `{ next, code, live, pay, gen, _pad, env... }` (16-byte aligned payload).
 pub const BLK_NODE_NEXT: u64 = 0u64;
@@ -117,7 +117,8 @@ pub fn unwind_drain_blk(page: u64, my_tid: u64, live: u64) {
 /// once before acquiring `BLK_LOCK_OFF`, so a trap while reading host limits never leaks the lock.
 @overflow(trap)
 priv fn blocking_ensure_budget(page: u64) {
-    if std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire) != 0 { return () }
+    // An RTOS has no thread limit to read: memory for a stack is the only one, met at the spawn.
+    if std.os.rtos() || std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.Acquire) != 0 { return () }
     let budget: u64 = total_os_threads_max(cpu_count());
     let _ = std.rt.atomic_cas_at<u64>(page + BLK_BUDGET_OFF, 0, budget, std.sync.Ordering.Release, std.sync.Ordering.Relaxed)
 }
@@ -131,9 +132,16 @@ pub fn blocking_width() -> u64 {
     if page == 0 { return 1 }
     blocking_ensure_budget(page);
     let cpus: u64 = cpu_count();
-    let want: u64 = if cpus < 2 { 2 } else { cpus };
+    let want: u64 = if cpus < 2 && !std.os.rtos() { 2 } else { cpus };
     let cap: u64 = blocking_cap_at(page);
     if cap == 0 { 1 } else if want > cap { cap } else { want }
+}
+
+/// The most `std.rt.OffPoolTasks` jobs that can hold a thread at once.
+@overflow(trap)
+pub fn blocking_limit() -> u64 {
+    let page: u64 = pool_page();
+    if page == 0 { 1 } else { blocking_cap_at(page) }
 }
 
 /// Configured blocking thread cap on `page` before applying the shared OS-thread budget.
@@ -141,7 +149,7 @@ pub fn blocking_width() -> u64 {
 @overflow(wrap)
 priv fn blocking_base_cap_at(page: u64) -> u64 {
     let cap: u64 = pool_ld(page + BLK_CAP_OFF);
-    if cap == 0 { BLOCKING_DEFAULT_CAP } else { cap }
+    if cap != 0 { cap } else if std.os.rtos() { host_max_tasks() } else { BLOCKING_DEFAULT_CAP }
 }
 
 /// The effective blocking thread cap on `page`: `BLK_CAP_OFF` (or `BLOCKING_DEFAULT_CAP` while it
@@ -747,7 +755,7 @@ pub fn blocking_done_at(page: u64, live: u64) {
 pub fn blocking_done(live: u64) {
     let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.SeqCst);
     std.sync.fence(std.sync.Ordering.SeqCst);
-    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if !host_blocks() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if page != 0u64 { blocking_wake_waiters_at(page) }
 }
 
@@ -756,11 +764,11 @@ pub fn blocking_done(live: u64) {
 /// mapping a pool page.
 @overflow(wrap)
 priv fn blocking_done_trap(live: u64, trap_code: u8) {
-    let page0: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page0: u64 = if !host_blocks() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     let _ = scope_meta_publish_trap_chain(page0, live, trap_code, false);
     let _ = live_done_trap(live, trap_code);
     std.sync.fence(std.sync.Ordering.SeqCst);
-    let page: u64 = if page0 != 0u64 { page0 } else if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if page0 != 0u64 { page0 } else if !host_blocks() { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if page != 0u64 { blocking_wake_waiters_at(page) }
 }
 

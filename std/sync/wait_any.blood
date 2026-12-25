@@ -524,7 +524,7 @@ priv fn wait_block(s: IoSlot, claim_a: u64, dl: Option<u64>, due_i: u64, due: Op
             }
             .Some(u - now)
         } else { .None };
-        if std.os.target_os() == 3u8 {
+        if !std.rt.host_blocks() {
             let _ = wait_claim(claim_a, WAIT_TAG_RECHECK)
             continue
         }

@@ -911,7 +911,11 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                 Option.Some(ty) => ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Enum
                 Option.None => false
             }
-            if is_enum {
+            let is_rtos = reg_ty is Option.Some(ty) && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Bool
+            if is_rtos {
+                // The VM's guests are hosts and WASM.
+                eval_set(mut f, dst, move Val.Bool { b: false })?
+            } else if is_enum {
                 eval_set(mut f, dst, move heap_own(mut h, move Cell.Enum { variant: os.to_u32(), fields: [] }, mut clk, f)?)?
             } else {
                 eval_set(mut f, dst, move Val.Bits { bits: os.to_u64() })?

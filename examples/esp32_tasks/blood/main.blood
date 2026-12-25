@@ -1,0 +1,156 @@
+/// Blood's tasks on FreeRTOS. Each export answers 0 when it found what it expected, unless it says
+/// otherwise.
+namespace taskdemo;
+
+/// CPU work whose answer the compiler cannot guess.
+fn collatz(seed: u32) -> u32 {
+    let n: u64 = seed.to_u64() + 1
+    let steps: u32 = 0
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { n * 3 + 1 }
+        steps += 1
+    }
+    steps
+}
+
+fn block(first: u32, count: u32) -> u32 {
+    let sum: u32 = 0
+    for i in first..first + count { sum += collatz(i) }
+    sum
+}
+
+/// Two forks and a join, against the same sum made here.
+@export("tasks_fork")
+pub fn fork_two(count: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        let got = scope {
+            let a = fork { block(0, count) }
+            let b = fork { block(count, count) }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+        }
+        if got == block(0, 2 * count) { 0 } else { 1 }
+    }
+}
+
+/// Both sides wait for the other's step, so it ends only if they really run at once.
+@export("tasks_channel")
+pub fn channel(items: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<u32> = std.sync.Channel.new(2)
+        let out = ch.sink()
+        let sum = scope {
+            let made = fork {
+                for i in 0..items { let _ = out.send(i).is_err() }
+            }
+            let total: u32 = 0
+            let n: u32 = 0
+            while n < items {
+                total += ch.recv() catch { _ => 0 }
+                n += 1
+            }
+            std.tasks.Task.join_ok(move made)
+            total
+        }
+        std.sync.Sink.release(move out)
+        std.sync.Channel.release(move ch)
+        if sum == items * (items - 1) / 2 { 0 } else { sum }
+    }
+}
+
+fn bump(m: std.sync.Mutex<u32>, rounds: u32) { for _ in 0..rounds { m.with { mut v => v += 1 } } }
+
+/// Four tasks count on one number.
+@export("tasks_mutex")
+pub fn mutex(rounds: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        let m = std.sync.Mutex.new(0u32)
+        scope {
+            let a = fork { bump(m, rounds) }
+            let b = fork { bump(m, rounds) }
+            let c = fork { bump(m, rounds) }
+            bump(m, rounds)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        let v = std.sync.Mutex.into_inner(move m)
+        if v == 4 * rounds { 0 } else { v }
+    }
+}
+
+struct Odd {}
+
+fn half(n: u32) -> u32 fails { Odd } {
+    if n % 2 == 1 { fail Odd {} }
+    n / 2
+}
+
+/// A failure inside a fork reaches the join.
+@export("tasks_error")
+pub fn error() -> u32 {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork { half(8)? }
+            let b = fork { half(7)? }
+            let x = match std.tasks.Task.join(move a) { .Ok(v) => v, .Err(_) => 100 }
+            let y = match std.tasks.Task.join(move b) { .Ok(_) => 100, .Err(_) => 4 }
+            if x + y == 8 { 0 } else { x + y }
+        }
+    }
+}
+
+/// A sleep of ten seconds that a timeout of 50 ms cancels.
+@export("tasks_timeout")
+pub fn timeout() -> u32 {
+    provide { std.tasks.PoolTasks } {
+        with_timeout(std.time.millis(50)) {
+            std.tasks.sleep(std.time.seconds(10)) catch { _ => () }
+            1u32
+        } catch { _ => 0u32 }
+    }
+}
+
+/// One fork reads `at` in a list of 100 while another sleeps. Past the end it traps: the scope still
+/// waits for the sleeper, and C sees the trap. Inside the list the answer is `at` + 1.
+@export("tasks_trap")
+pub fn trap(at: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork {
+                let v: Vec<u32> = []
+                for i in 0..100 { v.push(i.to_u32()) }
+                v[at.to_u64()]
+            }
+            let b = fork { std.tasks.sleep(std.time.millis(20)) catch { _ => () }; 1u32 }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+        }
+    }
+}
+
+fn row(i: u32) -> u32 { block(i * 500, 500) }
+
+/// The sum of `rows` rows of work, on this task alone.
+@export("tasks_serial")
+pub fn serial(rows: u32) -> u32 {
+    let s: u32 = 0
+    for i in 0..rows { s += row(i) }
+    s
+}
+
+/// The same sum with the rows shared among the cores.
+@export("tasks_par_map")
+pub fn parallel(rows: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        let ids: Vec<u32> = []
+        for i in 0..rows { ids.push(i) }
+        let s: u32 = 0
+        for v in std.tasks.par_map(ids, row) { s += v }
+        s
+    }
+}
+
+/// How many tasks `par_map` uses: the chip's cores.
+@export("tasks_width")
+pub fn width() -> u32 { provide { std.tasks.PoolTasks } { std.tasks.Tasks.width().to_u32() } }
+
+pub fn main() {}

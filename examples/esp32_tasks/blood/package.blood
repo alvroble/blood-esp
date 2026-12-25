@@ -1,0 +1,6 @@
+Package {
+    name: "taskdemo"
+    version: "0.1.0"
+    entry: "taskdemo.main"
+    ffi: Ffi { symbols: ["tasks_*"] }
+}

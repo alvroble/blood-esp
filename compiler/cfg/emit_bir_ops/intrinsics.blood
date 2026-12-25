@@ -41,7 +41,7 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.CarryingAdd | blood.intrinsics.IntrinsicId.BorrowingSub | blood.intrinsics.IntrinsicId.HeapBytes
         | blood.intrinsics.IntrinsicId.BufferCopies | blood.intrinsics.IntrinsicId.Steps
         | blood.intrinsics.IntrinsicId.VolatileZeroBytes | blood.intrinsics.IntrinsicId.VolatileZeroSlice | blood.intrinsics.IntrinsicId.CurrentTid
-        | blood.intrinsics.IntrinsicId.TargetOs | blood.intrinsics.IntrinsicId.TargetOsEnum
+        | blood.intrinsics.IntrinsicId.TargetOs | blood.intrinsics.IntrinsicId.TargetOsEnum | blood.intrinsics.IntrinsicId.TargetRtos
         | blood.intrinsics.IntrinsicId.CpuHas => IntrFamily.Scalar
         blood.intrinsics.IntrinsicId.BufCopyBytes | blood.intrinsics.IntrinsicId.BufFilled
         | blood.intrinsics.IntrinsicId.BufGet | blood.intrinsics.IntrinsicId.BufGrowU8
@@ -183,7 +183,7 @@ priv fn write_scalar_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intri
         blood.intrinsics.IntrinsicId.MonotonicNs => { compiler.BirOp.MonotonicNs { dst } }
         blood.intrinsics.IntrinsicId.WallNs => { compiler.BirOp.WallNs { dst } }
         blood.intrinsics.IntrinsicId.TargetLinux => { compiler.BirOp.TargetLinux { dst } }
-        blood.intrinsics.IntrinsicId.TargetOs | blood.intrinsics.IntrinsicId.TargetOsEnum => { compiler.BirOp.TargetOs { dst } }
+        blood.intrinsics.IntrinsicId.TargetOs | blood.intrinsics.IntrinsicId.TargetOsEnum | blood.intrinsics.IntrinsicId.TargetRtos => { compiler.BirOp.TargetOs { dst } }
         blood.intrinsics.IntrinsicId.CurrentTid => { compiler.BirOp.CurrentTid { dst } }
         blood.intrinsics.IntrinsicId.CpuHas => { compiler.BirOp.CpuHas { dst, mask: write_arg(args[0])? } }
         blood.intrinsics.IntrinsicId.WrappingAdd => { compiler.BirOp.Binary { dst, operand_ty: dt, op: compiler.BirBinOp.IntAddWrap, lhs: write_arg(args[0])?, rhs: write_arg(args[1])? } }

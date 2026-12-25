@@ -536,7 +536,7 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         }
         .TargetLinux { dst } | .TargetOs { dst } => {
             let tag = target_profile(c.on).os_tag().to_u64()
-            c.imm(.Acc, if op is .TargetOs { tag } else if tag == 0 { 1 } else { 0 })
+            c.imm(.Acc, if op is .TargetLinux { if tag == 0 { 1 } else { 0 } } else if b.f.reg_types[dst.to_u64()].to_u64() < b.m.types.len() && b.m.types[b.f.reg_types[dst.to_u64()].to_u64()] is .Bool { 0 } else { tag })
             c.put(b, dst, .Acc)?
         }
         .LoadPlace { dst, place } => {

@@ -419,6 +419,9 @@ priv fn hdr_render_decls(
         for i in 0..rt_hooks.len() {
             decls.push("extern ${HDR_HOST_HOOK_RETS[i]}${rt_hooks[i]}(void);\n")
         }
+        if compiler.target_is_esp_idf(target) {
+            decls.push("\n/* Sets up the FreeRTOS tasks that run `fork`s, from now on: at most `max_tasks` at once, each\n   with a stack of `stack_bytes` (0 keeps either), at `priority` (0: that of the task that\n   forks), on `core` (-1: any). */\nextern void blood_tasks_config(uint32_t max_tasks, uint32_t stack_bytes, uint32_t priority, int32_t core);\n")
+        }
     }
     decls.push("\n#ifdef __cplusplus\n}\n#endif\n")
     HdrDecls { decls, needs_arm_neon }

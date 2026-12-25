@@ -475,6 +475,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         if target_is_esp_idf(target) {
             push_freestanding_multi3(mut out, link)
             push_esp_alloc_wrappers(mut out, link)
+            push_esp_host_runtime(mut out, link, target)
         }
         if mode is .HostExport && target_is_darwin(target) {
             push_darwin_shared_tls_accessors(mut out)
