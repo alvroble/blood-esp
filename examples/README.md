@@ -31,6 +31,7 @@ its own build steps.
 | [`esp_idf/`](esp_idf/README.md) | Text, heap lists, errors and traps in an ESP-IDF app, called from C on ESP32-C3, ESP32-P4 and ESP32-S3 |
 | [`esp32_p4_touch/`](esp32_p4_touch/README.md) | A finger-painting app on an ESP32-P4 board's touch screen |
 | [`esp32_s3_touch/`](esp32_s3_touch/README.md) | The same app on an ESP32-S3 board with a 2-inch SPI screen |
+| [`esp32_tasks/`](esp32_tasks/README.md) | Tasks, locks and channels on FreeRTOS, and what the second core adds |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 
 CI does not build this folder. Use the steps in each README to try it.

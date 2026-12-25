@@ -2,8 +2,8 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
-# Blood needs about 8 KB of stack.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Blood needs about 8 KB of stack, and a task that forks a little more.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # The touch chip sleeps until a finger wakes it, and does not answer then.
 CONFIG_ESP_LCD_TOUCH_CST816S_DISABLE_READ_ID=y
