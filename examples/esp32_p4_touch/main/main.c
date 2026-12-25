@@ -107,6 +107,6 @@ void app_main(void)
     ESP_ERROR_CHECK(new_touch(&touch));
     ESP_LOGI(TAG, "touch ready");
 
-    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_SIZE, LCD_SIZE, 0);
+    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_SIZE, LCD_SIZE, 0, 0);
     ESP_LOGE(TAG, "stopped: %s, trap %d: %s", esp_err_to_name(err), (int)blood_last_trap_code(), blood_last_trap_msg());
 }

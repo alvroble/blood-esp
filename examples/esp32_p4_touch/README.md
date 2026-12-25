@@ -30,4 +30,5 @@ The first build downloads the two drivers. `PORT` is the board's `USB TO UART` c
 `CONFIG_ESP32P4_SELECTS_REV_LESS_V3`.
 
 Another panel needs another `main.c` only: `paint_run` takes any `esp_lcd` panel, any `esp_lcd_touch`
-chip and the size in pixels.
+chip, the size in pixels and how many steps ahead of the finger to draw: 0, or more for a touch chip that
+reports late.

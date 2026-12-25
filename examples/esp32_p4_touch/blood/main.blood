@@ -25,6 +25,9 @@ const MOST_FAILED_READS: u32 = 20
 /// The touch chip has nothing new on some reads, so a finger is up only after this many.
 const MISSES_TO_LIFT: u32 = 4
 
+/// A finger that stays put for this many reads has stopped.
+const READS_TO_STOP: u32 = 10
+
 /// The reads that wait while the panel is busy, before the reader waits too.
 const WAITING_READS: u64 = 32
 
@@ -36,9 +39,10 @@ const PAPER: u16 = 0xFFFF
 const BAR: u16 = 0x18E3
 const INK: [u16; 7] = [0x0000, 0xF800, 0xFD20, 0x07E0, 0x04FF, 0x801F, 0xFFFF]
 
-/// A finger on the glass, and where it was last seen.
+/// A finger on the glass, where it was last seen, and its last step: `still` reads ago it moved by
+/// `dx`, `dy`.
 @derive(Copy)
-struct Finger { track: u8, x: i32, y: i32, misses: u32 }
+struct Finger { track: u8, x: i32, y: i32, dx: i32, dy: i32, still: u32, misses: u32 }
 
 struct App {
     canvas: Canvas
@@ -47,16 +51,22 @@ struct App {
     /// The index in [[INK]] of the chosen color.
     ink: i32
     fingers: Vec<Finger>
+    /// How many steps ahead of a moving finger to draw, for a touch chip that reports late.
+    lead: i32
+    /// What the tips drawn ahead cover.
+    under: Vec<Patch>
     title: str
 }
 
-fn new_app(w: i32, h: i32) -> App {
+fn new_app(w: i32, h: i32, lead: i32) -> App {
     let bar = h / 8
     let app = App {
         canvas: new_canvas(w, h, PAPER)
         paper: Rect { x: 0, y: bar, w, h: h - 2 * bar }
         ink: 1
         fingers: []
+        lead
+        under: []
         title: ""
     }
     draw_title(mut app, "BLOOD PAINT")
@@ -106,6 +116,50 @@ fn feel(mut app: App, last: Option<Finger>, p: Point) {
     stroke(mut app.canvas, app.paper, x0, y0, x, y, most(app.canvas.w / 90, 2), ink)
 }
 
+/// The finger seen at `p`, which was `last` before.
+fn step(last: Option<Finger>, p: Point) -> Finger {
+    let now = Finger { track: p.track, x: p.x.to_i32(), y: p.y.to_i32(), dx: 0, dy: 0, still: 0, misses: 0 }
+    if last is .Some(f) {
+        if f.x != now.x || f.y != now.y {
+            now.dx = now.x - f.x
+            now.dy = now.y - f.y
+        } else if f.still + 1 < READS_TO_STOP {
+            now.dx = f.dx
+            now.dy = f.dy
+            now.still = f.still + 1
+        }
+    }
+    now
+}
+
+/// Draws each stroke on to where its finger should be by now. [[hide_tips]] takes that back, so a
+/// wrong guess leaves no mark.
+fn show_tips(mut app: App) {
+    let far = app.canvas.w / 5
+    let radius = most(app.canvas.w / 90, 2)
+    let paper = app.paper
+    for f in app.fingers {
+        let x = f.x + most(least(f.dx * app.lead, far), -far)
+        let y = f.y + most(least(f.dy * app.lead, far), -far)
+        if x == f.x && y == f.y { continue }
+        let x0 = most(least(f.x, x) - radius, paper.x)
+        let y0 = most(least(f.y, y) - radius, paper.y)
+        let x1 = least(most(f.x, x) + radius + 1, paper.x + paper.w)
+        let y1 = least(most(f.y, y) + radius + 1, paper.y + paper.h)
+        if x0 >= x1 || y0 >= y1 { continue }
+        app.under.push(save(app.canvas, Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }))
+        stroke(mut app.canvas, paper, f.x, f.y, x, y, radius, INK[app.ink.to_u64()])
+    }
+}
+
+/// Takes the tips off the picture, the last one first: they may overlap.
+fn hide_tips(mut app: App) {
+    loop {
+        let p = app.under.pop() catch { _ => return }
+        restore(mut app.canvas, p)
+    }
+}
+
 /// Takes one read of the touch chip.
 fn update(mut app: App, points: [Point]) {
     let seen: Vec<Finger> = []
@@ -113,11 +167,13 @@ fn update(mut app: App, points: [Point]) {
         let last: Option<Finger> = .None
         for f in app.fingers { if f.track == p.track { last = .Some(f) } }
         feel(mut app, last, p)
-        seen.push(Finger { track: p.track, x: p.x.to_i32(), y: p.y.to_i32(), misses: 0 })
+        seen.push(step(last, p))
     }
     for f in app.fingers {
         if seen.any({ s => s.track == f.track }) || f.misses + 1 >= MISSES_TO_LIFT { continue }
-        seen.push(Finger { track: f.track, x: f.x, y: f.y, misses: f.misses + 1 })
+        let gone = f
+        gone.misses += 1
+        seen.push(gone)
     }
     app.fingers = seen
 }
@@ -167,12 +223,14 @@ fn paint(mut app: App, panel: std.ffi.Ptr<u8>, readings: std.sync.Channel<Readin
         let drawn = send(mut app.canvas, panel)
         if drawn != 0 { return drawn }
         let r = readings.recv() ?? return 0
+        hide_tips(mut app)
         // Everything read while the panel was busy goes into one picture.
         loop {
             if r.err != 0 { return r.err }
             update(mut app, r.points[0..r.count.to_u64()])
             r = match readings.try_recv() { .Ok(next) => next, .Err(_) => break }
         }
+        show_tips(mut app)
         // The title goes in the next send: together they would span the rows in between.
         let painted = send(mut app.canvas, panel)
         if painted != 0 { return painted }
@@ -182,11 +240,11 @@ fn paint(mut app: App, panel: std.ffi.Ptr<u8>, readings: std.sync.Channel<Readin
     0
 }
 
-/// Runs the app on a `w` by `h` panel for `frames` turns, or for good when `frames` is 0. It ends
+/// Runs the app on a `w` by `h` panel, drawing `lead` steps ahead of each finger, for `frames` turns, or for good when `frames` is 0. It ends
 /// early with the driver's error code when the panel or the touch chip fails.
 @export("paint_run")
-pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frames: u32) -> i32 {
-    let app = new_app(w, h)
+pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, lead: i32, frames: u32) -> i32 {
+    let app = new_app(w, h, lead)
     let readings: std.sync.Channel<Reading> = std.sync.Channel.new(WAITING_READS)
     let out = readings.sink()
     let err = provide { std.tasks.PoolTasks, Board } {
@@ -206,14 +264,14 @@ pub fn run(panel: std.ffi.Ptr<u8>, touch: std.ffi.Ptr<u8>, w: i32, h: i32, frame
 pub fn main() {}
 
 test "a stroke stays on the paper" {
-    let app = new_app(80, 80)
+    let app = new_app(80, 80, 0)
     update(mut app, [Point { track: 1, x: 40, y: 12, strength: 1 }])
     assert app.canvas.px[12 * 80 + 40] == INK[1]
     assert app.canvas.px[9 * 80 + 40] == BAR
 }
 
 test "a finger that lifts starts a new stroke" {
-    let app = new_app(80, 80)
+    let app = new_app(80, 80, 0)
     update(mut app, [Point { track: 1, x: 10, y: 40, strength: 1 }])
     update(mut app, [])
     update(mut app, [Point { track: 1, x: 30, y: 40, strength: 1 }])
@@ -224,7 +282,7 @@ test "a finger that lifts starts a new stroke" {
 }
 
 test "the bottom row picks a color and clears the paper" {
-    let app = new_app(80, 80)
+    let app = new_app(80, 80, 0)
     update(mut app, [Point { track: 1, x: 35, y: 75, strength: 1 }])
     assert app.ink == 3
     for _ in 0..4 { update(mut app, []) }
@@ -233,4 +291,21 @@ test "the bottom row picks a color and clears the paper" {
     for _ in 0..4 { update(mut app, []) }
     update(mut app, [Point { track: 1, x: 75, y: 75, strength: 1 }])
     assert app.canvas.px[40 * 80 + 40] == PAPER
+}
+
+test "the tip ahead of a finger leaves no mark" {
+    let plain = new_app(80, 80, 0)
+    let led = new_app(80, 80, 2)
+    for i in 0..6u16 {
+        let p = [Point { track: 1, x: 10 + i * 5, y: 30 + i * 3, strength: 1 }]
+        update(mut plain, p)
+        hide_tips(mut led)
+        update(mut led, p)
+        show_tips(mut led)
+    }
+    // The finger is at 35, 45 and its last step was 5, 3.
+    assert plain.canvas.px[51 * 80 + 45] == PAPER
+    assert led.canvas.px[51 * 80 + 45] == INK[1]
+    hide_tips(mut led)
+    assert led.canvas.px == plain.canvas.px
 }

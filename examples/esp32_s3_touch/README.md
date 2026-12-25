@@ -4,7 +4,9 @@ The app of [`examples/esp32_p4_touch`](../esp32_p4_touch), for Waveshare's ESP32
 (240x320). The Blood code is the same files; `main/main.c` starts this board's ST7789 panel over SPI
 and its CST816D touch chip instead.
 
-The touch chip reports one finger. It may sleep until the first touch, which then only wakes it.
+The touch chip reports one finger, says that it moved only some 50 ms after it does, and smooths its
+positions. The app hides part of that: it draws each stroke two steps ahead and corrects it on the next
+read. It may sleep until the first touch, which then only wakes it.
 
 ## Build it
 

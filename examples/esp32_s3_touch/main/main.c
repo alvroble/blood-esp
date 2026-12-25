@@ -24,6 +24,8 @@
 #define PIN_SCL GPIO_NUM_47
 
 #define TOUCH_REG_STAY_AWAKE 0xFE
+// The chip smooths what it reports, every 17 ms, and falls behind the finger. Draw two steps ahead.
+#define TOUCH_LEAD 2
 
 static const char *TAG = "paint";
 
@@ -81,6 +83,13 @@ static esp_err_t read_touch(esp_lcd_touch_handle_t touch)
         const uint8_t on = 1;
         touch_awake = esp_lcd_panel_io_tx_param(touch->io, TOUCH_REG_STAY_AWAKE, &on, 1) == ESP_OK;
         ESP_LOGI(TAG, "touch chip awake");
+    }
+    // A read may catch the chip between writing one coordinate and the other: read a new position again.
+    static uint16_t x, y;
+    if (touch->data.points && (touch->data.coords[0].x != x || touch->data.coords[0].y != y)) {
+        if (read_chip(touch) != ESP_OK) touch->data.points = 0;
+        x = touch->data.coords[0].x;
+        y = touch->data.coords[0].y;
     }
     return ESP_OK;
 }
@@ -140,6 +149,6 @@ void app_main(void)
     ESP_ERROR_CHECK(new_touch(&touch));
     ESP_LOGI(TAG, "touch ready");
 
-    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_W, LCD_H, 0);
+    int32_t err = paint_run((uint8_t *)panel, (uint8_t *)touch, LCD_W, LCD_H, TOUCH_LEAD, 0);
     ESP_LOGE(TAG, "stopped: %s, trap %d: %s", esp_err_to_name(err), (int)blood_last_trap_code(), blood_last_trap_msg());
 }

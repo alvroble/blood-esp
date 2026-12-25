@@ -66,6 +66,30 @@ fn stroke(mut c: Canvas, clip: Rect, x0: i32, y0: i32, x1: i32, y1: i32, radius:
     }
 }
 
+/// A copy of the pixels in `area`, to put back later.
+struct Patch { area: Rect, px: Vec<u16> }
+
+/// Copies `area`, which must be inside the canvas.
+fn save(c: Canvas, area: Rect) -> Patch {
+    let px: Vec<u16> = []
+    for y in area.y..area.y + area.h {
+        for x in area.x..area.x + area.w { px.push(c.px[(y * c.w + x).to_u64()]) }
+    }
+    Patch { area, px }
+}
+
+/// Puts a saved area back.
+fn restore(mut c: Canvas, p: Patch) {
+    let i: u64 = 0
+    for y in p.area.y..p.area.y + p.area.h {
+        for x in p.area.x..p.area.x + p.area.w {
+            c.px[(y * c.w + x).to_u64()] = p.px[i]
+            i += 1
+        }
+    }
+    touch_rows(mut c, p.area.y, p.area.y + p.area.h)
+}
+
 /// Writes `text` with each font dot `scale` pixels wide.
 fn draw_text(mut c: Canvas, x: i32, y: i32, scale: i32, text: str, color: u16) {
     for i in 0..text.len() {
