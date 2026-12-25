@@ -7,6 +7,8 @@
 #include "taskdemo.h"
 
 #define TRAP_BOUNDS_CHECK 4
+// About two seconds of work on one core. Over five without a pause sets off the task watchdog.
+#define ROWS 600
 
 static int wrong;
 
@@ -49,8 +51,8 @@ void app_main(void)
     check("after trap", tasks_channel(200), 0, 0);
 
     uint32_t one, all;
-    int64_t alone = timed(tasks_serial, 2000, &one);
-    int64_t shared = timed(tasks_par_map, 2000, &all);
+    int64_t alone = timed(tasks_serial, ROWS, &one);
+    int64_t shared = timed(tasks_par_map, ROWS, &all);
     check("par_map", all, one, 0);
     printf("%lu core(s): %lld ms alone, %lld ms shared, %.2f times as fast\n", (unsigned long)tasks_width(),
            alone / 1000, shared / 1000, (double)alone / shared);
