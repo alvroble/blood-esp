@@ -30,7 +30,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
 | `esp32c3` | `riscv32-esp32c3-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU, no hardware yet |
 | `esp32p4` | `riscv32-esp32p4-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU and on an ESP32-P4 v1.0 board |
-| `esp32s3` | `xtensa-esp32s3-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU, no hardware yet |
+| `esp32s3` | `xtensa-esp32s3-none-elf` | `staticlib`, `ir` | Experimental; ESP-IDF 5.5 in QEMU and on an ESP32-S3 v0.2 board |
 
 ## Other accepted spellings
 
