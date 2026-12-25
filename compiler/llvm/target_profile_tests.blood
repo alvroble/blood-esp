@@ -350,7 +350,7 @@ test "ESP-IDF rows pair each chip with its own triple, float ABI and ISA" {
     assert esp_isa_flags(LlvmTarget.Riscv32Esp32P4) == ["-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"]
     let s3 = target_profile(LlvmTarget.XtensaEsp32S3)
     assert s3.c_abi == CAbi.Xtensa && s3.arch == TargetArch.Xtensa
-    assert esp_isa_flags(LlvmTarget.XtensaEsp32S3) == ["-mcpu=esp32s3"]
+    assert esp_isa_flags(LlvmTarget.XtensaEsp32S3) == ["-mcpu=esp32s3", "-Xclang", "-target-feature", "-Xclang", "-bool"]
     for p in [c3, p4, s3] {
         assert p.ptr_width == PtrWidth.B32 && c_abi_ptr(p.c_abi) == PtrWidth.B32
         assert p.obj_format == ObjFormat.Elf && p.uses_comdat() && p.blame_section_name() == ""

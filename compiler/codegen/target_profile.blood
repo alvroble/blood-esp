@@ -219,12 +219,13 @@ pub enum TargetArch {
 
 /// The flags that fix the ISA and ABI of a clang compile for an ESP-IDF target; none elsewhere.
 /// ESP32-P4 states the base every silicon revision runs (`zcb`, `zcmt` and the Xesp extensions
-/// need 3.0 or later).
+/// need 3.0 or later). ESP32-S3 turns off the boolean registers for whole vectors: LLVM keeps every
+/// lane of an `<N x i1>` in the same one, so vector masks came out wrong. Float compares still use them.
 pub fn compiler.esp_isa_flags(t: LlvmTarget) -> Vec<str> {
     match t {
         LlvmTarget.Riscv32Esp32C3 => ["-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"],
         LlvmTarget.Riscv32Esp32P4 => ["-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"],
-        LlvmTarget.XtensaEsp32S3 => ["-mcpu=esp32s3"],
+        LlvmTarget.XtensaEsp32S3 => ["-mcpu=esp32s3", "-Xclang", "-target-feature", "-Xclang", "-bool"],
         _ => [],
     }
 }
