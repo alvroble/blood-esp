@@ -4,12 +4,21 @@ namespace blood.emit;
 /// The alignment Xtensa's windowed calling convention gives the stack pointer.
 priv const XTENSA_STACK_ALIGN: u64 = 16
 
+/// `ir` ready for LLVM's Xtensa backend: [[emit_ir_xtensa_allocas]] places the stack variables that
+/// ask for more than the stack's alignment, and `"no-realign-stack"` covers the ones LLVM raises
+/// itself. Its optimizer marks a buffer that a 32-byte vector is stored to as `align 32`, the frame
+/// still gives it 16, and the backend then turns `buffer + 16` into `buffer | 16`.
+pub fn emit_ir_xtensa_stack(ir: str) -> str {
+    let fp = "\"frame-pointer\"=\"none\""
+    std.text.replace(emit_ir_xtensa_allocas(ir), fp, "$fp \"no-realign-stack\"")
+}
+
 /// `ir` with every stack variable aligned to more than the stack itself placed by hand, inside a
 /// larger one. LLVM's Xtensa backend aligns the whole frame for such a variable by adding to `a1`
 /// after `entry` reserved the frame's exact size, so the frame runs into its caller's saved
 /// registers, and arguments passed on the stack are read from the wrong place.
 @overflow(trap)
-pub fn emit_ir_xtensa_stack(ir: str) -> str {
+priv fn emit_ir_xtensa_allocas(ir: str) -> str {
     let mark = " = alloca "
     let out: std.text.Builder = std.text.Builder.new()
     let copied: u64 = 0
@@ -46,4 +55,9 @@ test "a stack variable aligned past Xtensa's stack is placed inside a larger one
     assert emit_ir_xtensa_stack(kept) == kept
     let got = emit_ir_xtensa_stack("entry:\n$kept  %slot_2 = alloca %S_1, align 64, !dbg !7\n  ret void\n")
     assert got == "entry:\n$kept  %slot_2.room = alloca { %S_1, [64 x i8] }, align 16\n  %slot_2.at = ptrtoint ptr %slot_2.room to i32\n  %slot_2.up = add i32 %slot_2.at, 63\n  %slot_2.lo = and i32 %slot_2.up, -64\n  %slot_2 = inttoptr i32 %slot_2.lo to ptr\n  ret void\n"
+}
+
+test "no Xtensa function trusts a stack alignment its frame does not give" {
+    let got = emit_ir_xtensa_stack("attributes #0 = { nounwind \"frame-pointer\"=\"none\" }\nattributes #1 = { cold }\n")
+    assert got == "attributes #0 = { nounwind \"frame-pointer\"=\"none\" \"no-realign-stack\" }\nattributes #1 = { cold }\n"
 }
