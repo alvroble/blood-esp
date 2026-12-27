@@ -374,6 +374,21 @@ test "Wasm32 PtrWidth.B32 emits i32 GEPs after i64 bounds checks and !range on n
     assert !sl64.contains("!range !{i64 0, i64 4294967296}")
 }
 
+test "ESP32 targets load the length of a non-ZST slice or buf as i32, and Wasm32 does not" {
+    for t in [LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.XtensaEsp32S3] {
+        let w = gep_probe_module("${target_profile(t).triple()}")
+        let sl = gep_emit_def(w.clone(), 0)?
+        assert sl.contains("%sll_0.w = load i32, ptr %sllp_0, align 8\n  %sll_0 = zext i32 %sll_0.w to i64")
+        let bf = gep_emit_def(w.clone(), 4)?
+        assert bf.contains("%bf0_l.w = load i32, ptr %bf0_lp, align 8\n  %bf0_l = zext i32 %bf0_l.w to i64")
+        // A zero-sized element takes no memory, so its length can pass 2^32 and stays 64 bits.
+        let zst = gep_emit_def(w, 5)?
+        assert !zst.contains("load i32, ptr %sllp_")
+    }
+    let wasm = gep_probe_module("wasm32-unknown-unknown")
+    for d in [0u32, 4u32, 5u32, 6u32] { assert !gep_emit_def(wasm.clone(), d)?.contains(".w = load i32") }
+}
+
 test "clang-23 wasm32 -O3 -msimd128 -S: idx = 0x1_0000_0000 (>= 2^32) still traps before i32 GEP" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
