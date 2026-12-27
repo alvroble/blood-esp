@@ -28,12 +28,19 @@ Then, with ESP-IDF 5.5 installed and its `export.sh` loaded:
 python "$IDF_PATH/tools/idf_tools.py" install esp-clang
 export BLOOD=/tmp/blood-esp
 export BLOOD_STD_STORE=/tmp/std-esp
-export BLOOD_CC=/path/to/esp-clang/bin/clang   # under ~/.espressif/tools/esp-clang/
+export BLOOD_CC=/path/to/esp-clang/bin/clang   # see below for the ESP32-S3
 
 cd examples/esp_idf
 idf.py set-target esp32p4   # or esp32c3, esp32s3
 idf.py build
 ```
+
+**The ESP32-S3 needs Espressif's Clang 22.** `idf_tools.py` installs Clang 19.1.2 for ESP-IDF 5.5,
+under `~/.espressif/tools/esp-clang/`. It builds for the ESP32-P4, but crashes on Blood's vector code
+for the ESP32-S3. Download `clang-esp-22.1.4_20260825` for your computer from
+[Espressif's releases](https://github.com/espressif/llvm-project/releases/tag/esp-22.1.4_20260825)
+and set `BLOOD_CC` to its `bin/clang`. That version works for all three chips, and is the one this
+port is tested with.
 
 ESP32-P4 chips before revision 3.0 need `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`; ESP-IDF builds for
 3.1 and later by default, and one image does not run on both.

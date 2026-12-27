@@ -2,7 +2,7 @@ idf_component_register(SRCS "main.c"
     REQUIRES esp_lcd_touch_cst816s esp_lcd esp_driver_gpio esp_driver_i2c esp_driver_spi)
 
 # Blood compiles its package to one static archive and a C header for the chip in use. `BLOOD`
-# names the compiler, and `BLOOD_CC` (Espressif's clang, `idf_tools.py install esp-clang`) is read
+# names the compiler, and `BLOOD_CC` (Espressif's clang; `examples/esp_idf/README.md` says which) is read
 # by the compiler itself.
 # The app is the one of the ESP32-P4 example.
 set(blood_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../esp32_p4_touch/blood")
