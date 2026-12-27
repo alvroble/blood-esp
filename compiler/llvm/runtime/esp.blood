@@ -28,6 +28,49 @@ pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
     ])
 }
 
+/// The `bind:` block of `@__blood_arena_thread_attach` on ESP-IDF, which hands the exit hook this
+/// task's block, or takes it back once the task has none.
+///
+/// ESP-IDF runs the hook of a task made with `xTaskCreate` on whichever task cleans up after it: the
+/// idle task, or one that deletes it. Thread-locals there are that other task's, so the block has to
+/// come with the hook. It must follow every store to `@__blood_arena_base`.
+pub fn write_esp_arena_attach_bind(mut out: str) {
+    out.push("bind:\n  %key = load i32, ptr @__blood_arena_key, align 4\n  %bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %base = load ptr, ptr %bp, align 4\n  %sr = call i32 @pthread_setspecific(i32 %key, ptr %base)\n  br label %done\n")
+}
+
+/// ESP-IDF's `@__blood_arena_thread_dtor`: frees the block `%v` of a task that ended, with the
+/// overflow segments and spares its tail lists, as `std.rt.arena_release` does for a live one. It
+/// reads no thread-local: they are another task's ([[write_esp_arena_attach_bind]]), and reading one
+/// would make ESP-IDF's idle task allocate its own copy of them all, on a small stack.
+pub fn write_esp_arena_dtor(mut out: str, link: str) {
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0", [
+        ("entry", [
+            "%cap64 = load i64, ptr @__blood_arena_cap, align 8", "%cap = trunc i64 %cap64 to i32",
+            "%end = getelementptr inbounds i8, ptr %v, i32 %cap", "%tag_p = getelementptr inbounds i8, ptr %end, i32 -16",
+            "%tag = load i64, ptr %tag_p, align 8", "%v32 = ptrtoint ptr %v to i32", "%v64 = zext i32 %v32 to i64",
+            "%want = xor i64 %v64, ${std.rt.ARENA_TAIL_TAG}", "%tagged = icmp eq i64 %tag, %want", "br i1 %tagged, label %lists, label %block",
+        ]),
+        ("lists", [
+            "%chain_p = getelementptr inbounds i8, ptr %end, i32 -8", "%chain = load i64, ptr %chain_p, align 8",
+            "%spare_p = getelementptr inbounds i8, ptr %end, i32 -24", "%spares = load i64, ptr %spare_p, align 8", "br label %next",
+        ]),
+        // The chain first, then the spares.
+        ("next", [
+            "%cur = phi i64 [ %chain, %lists ], [ %prev, %segment ], [ %spares, %swap ]",
+            "%left = phi i64 [ %spares, %lists ], [ %left, %segment ], [ 0, %swap ]",
+            "%some = icmp ne i64 %cur, 0", "br i1 %some, label %segment, label %swap_or_end",
+        ]),
+        ("segment", [
+            "%cur32 = trunc i64 %cur to i32", "%seg = inttoptr i32 %cur32 to ptr",
+            "%prev_p = getelementptr inbounds i8, ptr %seg, i32 ${std.rt.SLAB_OFF_PREV}", "%prev = load i64, ptr %prev_p, align 8",
+            "call void @free(ptr %seg)", "br label %next",
+        ]),
+        ("swap_or_end", ["%more = icmp ne i64 %left, 0", "br i1 %more, label %swap, label %block"]),
+        ("swap", ["br label %next"]),
+        ("block", ["call void @free(ptr %v)", "ret void"]),
+    ])
+}
+
 /// How many worker tasks Blood keeps at most, and the stack of each, unless the program says so.
 /// The runtime itself takes 6 KB of that stack on RISC-V and 7 KB on Xtensa.
 priv const ESP_TASKS_MAX: u32 = 8

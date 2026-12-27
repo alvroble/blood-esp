@@ -1,5 +1,5 @@
 /// std.rt's arena: the per-thread bump pointer every `region { }` hands scratch memory from,
-/// plus 1 MiB chained slab segments (`slab_*`).
+/// plus 1 MiB chained slab segments (`slab_*`), or 64 KiB ones on an RTOS.
 ///
 /// One arena per thread, used as a stack: `region { }` saves the watermark, allocates above it,
 /// and restores it on the way out. The TLS cells are `STATE_ARENA_BASE` (the block), the
@@ -29,12 +29,25 @@ namespace std.rt;
 /// Default segment size for chained arena slabs (1 MiB).
 pub const std.rt.ARENA_SLAB_BYTES: u64 = 1048576;
 
+/// The same on an RTOS (64 KiB), where every task that uses an arena takes one from a few MB of
+/// memory, or less.
+pub const std.rt.ARENA_RTOS_SLAB_BYTES: u64 = 65536;
+
 /// Maximum total bytes of parked overflow spare segments retained per thread (4 MiB).
 priv const ARENA_SPARE_MAX_BYTES: u64 = 4u64 * ARENA_SLAB_BYTES;
 
+/// The segment size where this runs.
+@inline
+priv fn arena_slab_bytes() -> u64 { if std.os.rtos() { ARENA_RTOS_SLAB_BYTES } else { ARENA_SLAB_BYTES } }
+
+/// The most spare bytes a thread keeps where this runs: four segments.
+@inline
+priv fn arena_spare_max_bytes() -> u64 { if std.os.rtos() { 4u64 * ARENA_RTOS_SLAB_BYTES } else { ARENA_SPARE_MAX_BYTES } }
+
 /// 64-byte header at the start of each chained slab segment so payload begins cache-line aligned.
 priv const SLAB_HDR_BYTES: u64 = 64;
-priv const SLAB_OFF_PREV: u64 = 0;
+/// The runtime's ESP-IDF exit hook reads this and the tail tag (`compiler/llvm/runtime/esp.blood`).
+pub const std.rt.SLAB_OFF_PREV: u64 = 0;
 priv const SLAB_OFF_CAP: u64 = 8;
 priv const SLAB_OFF_USED: u64 = 16;
 priv const SLAB_OFF_SEGS: u64 = 24;
@@ -51,7 +64,7 @@ priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
 
 /// The block's last bytes, past every block offset: the chain tag and head live in its last 16.
 pub const std.rt.ARENA_TAIL_BYTES: u64 = 64;
-priv const ARENA_TAIL_TAG: u64 = 0xB100_DA7E_4A5E_6A11u64;
+pub const std.rt.ARENA_TAIL_TAG: u64 = 0xB100_DA7E_4A5E_6A11u64;
 
 /// `bytes` more bytes of this thread's arena at `align`, starting from `start`, as its address.
 /// Small enough to inline at every region allocation: anything but a bump inside the block is
@@ -136,7 +149,7 @@ pub fn arena_cap_spares(spares: u64) -> (u64, u64) {
     let (fits, count): (bool, u64) = loop (cur: u64 = spares, used: u64 = 0u64, n: u64 = 0u64) {
         if cur == 0u64 { break (true, n) };
         let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
-        if c > ARENA_SPARE_MAX_BYTES - used { break (false, 0u64) };
+        if c > arena_spare_max_bytes() - used { break (false, 0u64) };
         continue(rt_load_u64(cur, SLAB_OFF_PREV), used + c, n + 1u64)
     };
     if fits {
@@ -156,7 +169,7 @@ pub fn arena_cap_spares(spares: u64) -> (u64, u64) {
         if cur == 0u64 { break (kept_head, kept_n, excess) };
         let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
         let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
-        if c <= ARENA_SPARE_MAX_BYTES - used {
+        if c <= arena_spare_max_bytes() - used {
             rt_store_u64(cur, SLAB_OFF_PREV, 0u64);
             if kept_tail == 0u64 {
                 continue(next, cur, cur, kept_n + 1u64, used + c, excess)
@@ -212,7 +225,7 @@ pub fn arena_take(live: u64, cap: u64, need: u64) -> (u64, u64) {
         if cur == 0u64 { break (0u64, 0u64) };
         let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
         let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
-        if c >= need && (c <= ARENA_SLAB_BYTES || c - need <= need) {
+        if c >= need && (c <= arena_slab_bytes() || c - need <= need) {
             if prev == 0u64 { break (cur, next) };
             rt_store_u64(prev, SLAB_OFF_PREV, next);
             break (cur, spares)
@@ -327,7 +340,7 @@ pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u6
         if std.os.target_os() < 2u8 && std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Relaxed) == 0u64 {
             rt_prof_ensure_init_cold();
         };
-        let seg_bytes: u64 = if need > ARENA_SLAB_BYTES { need } else { ARENA_SLAB_BYTES };
+        let seg_bytes: u64 = if need > arena_slab_bytes() { need } else { arena_slab_bytes() };
         let raw: u64 = if std.os.target_os() == 2u8 {
             std.rt.win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(if seg_bytes == 0u64 { 1u64 } else { seg_bytes }, 16u64) })
         } else {
@@ -555,7 +568,7 @@ pub fn slab_new(min_bytes: u64) -> u64 {
     } else {
         min_bytes + SLAB_HDR_BYTES
     };
-    let cap: u64 = if want > ARENA_SLAB_BYTES { want } else { ARENA_SLAB_BYTES };
+    let cap: u64 = if want > arena_slab_bytes() { want } else { arena_slab_bytes() };
     slab_alloc_segment(0u64, cap, 1u64, 0u64, SlabCharge.Heap)
 }
 
@@ -583,7 +596,7 @@ priv fn slab_grow(head: u64, bytes: u64, align: u64) -> (u64, u64) {
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
     };
     let need: u64 = SLAB_HDR_BYTES + pad + bytes;
-    let seg_cap: u64 = if need > ARENA_SLAB_BYTES { need } else { ARENA_SLAB_BYTES };
+    let seg_cap: u64 = if need > arena_slab_bytes() { need } else { arena_slab_bytes() };
     let segs: u64 = if head == 0u64 { 1u64 } else { rt_load_u64(head, SLAB_OFF_SEGS) + 1u64 };
     let prev_used: u64 = if head == 0u64 {
         0u64
