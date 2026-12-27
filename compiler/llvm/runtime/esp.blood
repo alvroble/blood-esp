@@ -28,6 +28,177 @@ pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
     ])
 }
 
+/// The first length of a task's table of thread-locals, which holds the runtime's own with room to
+/// spare. It grows by as much when a program has more.
+priv const ESP_TASK_TABLE_VARS: u32 = 31
+
+/// Instructions that put the address of this task's `@__blood_task_slot` in `%slot`. FreeRTOS gives
+/// every task its own copy of ELF thread-locals, and `-femulated-tls` keeps LLVM from naming one, so
+/// this spells the local-exec access out. RISC-V's three instructions go together: its linker drops
+/// the first two and has the last one add to `tp` itself.
+priv fn esp_task_slot_ir(target: LlvmTarget) -> str {
+    if target_profile(target).arch is TargetArch.Xtensa {
+        "%area = call ptr asm \"rur.threadptr $0\", \"=r\"()\n  %offset = call i32 asm \".literal .Ltask_slot$${:uid}, __blood_task_slot@TPOFF\\0Al32r $0, .Ltask_slot$${:uid}\", \"=r\"()\n  %slot = getelementptr i8, ptr %area, i32 %offset"
+    } else {
+        "%slot = call ptr asm \"lui $0, %tprel_hi(__blood_task_slot)\\0Aadd $0, $0, tp, %tprel_add(__blood_task_slot)\\0Aaddi $0, $0, %tprel_lo(__blood_task_slot)\", \"=r\"()"
+    }
+}
+
+/// `__blood_setjmp` and `__blood_longjmp`, the pair every guarded `@export` arms on Xtensa.
+///
+/// newlib's `setjmp` first writes every live register window to the stack, through an exception that
+/// saves the whole context, and each caller then takes another exception to read its own back. A
+/// call that does not trap needs none of it: the frame that armed the buffer is still there when a
+/// trap jumps to it, so its callers' windows can wait until then.
+///
+/// `__blood_setjmp` runs without `entry`, so it still sees its caller's window. It keeps `a0` to
+/// `a7`, and the return address with the window size `call8` puts in its top bits (words 0 to 8).
+/// `__blood_longjmp` writes the windows out, puts those eight registers where the window underflow
+/// of its own `retw` reads them (`a0` to `a3` below its frame, `a4` to `a7` at the top of the frame
+/// it returns to), and returns there. Code runs from `0x40000000` up to `0x7FFFFFFF`.
+pub fn push_xtensa_setjmp(mut out: str) {
+    for line in [
+        ".section .text.__blood_setjmp,\\22ax\\22,@progbits", ".balign 4", ".global __blood_setjmp",
+        ".type __blood_setjmp, @function", "__blood_setjmp:",
+        "s32i a0, a10, 0", "s32i a1, a10, 4", "s32i a2, a10, 8", "s32i a3, a10, 12",
+        "s32i a4, a10, 16", "s32i a5, a10, 20", "s32i a6, a10, 24", "s32i a7, a10, 28", "s32i a8, a10, 32",
+        "movi a9, 1", "slli a9, a9, 30", "sub a8, a8, a9", "movi a10, 0", "jx a8",
+        ".size __blood_setjmp, . - __blood_setjmp",
+        ".section .text.__blood_longjmp,\\22ax\\22,@progbits", ".balign 4", ".global __blood_longjmp",
+        ".type __blood_longjmp, @function", "__blood_longjmp:",
+        "entry a1, 32", "mov a4, a2", "movi a2, 0", "syscall",
+        "l32i a5, a4, 4", "addi a5, a5, -16", "l32i a5, a5, 4", "addi a5, a5, -32",
+        "l32i a6, a4, 16", "s32i a6, a5, 0", "l32i a6, a4, 20", "s32i a6, a5, 4",
+        "l32i a6, a4, 24", "s32i a6, a5, 8", "l32i a6, a4, 28", "s32i a6, a5, 12",
+        "addi a5, a1, -16",
+        "l32i a6, a4, 0", "s32i a6, a5, 0", "l32i a6, a4, 4", "s32i a6, a5, 4",
+        "l32i a6, a4, 8", "s32i a6, a5, 8", "l32i a6, a4, 12", "s32i a6, a5, 12",
+        "l32i a0, a4, 32", "mov a2, a3", "retw",
+        ".size __blood_longjmp, . - __blood_longjmp", ".text",
+    ] { out.push("module asm \"$line\"\n") }
+}
+
+/// `__emutls_get_address` for the thread-locals of an ESP-IDF archive, whose link sends its calls
+/// here (`--wrap`). Every guarded `@export` call reads several, and libgcc's version finds the task's
+/// table through ESP-IDF's `pthread_getspecific`, which masks interrupts and walks two lists.
+///
+/// Here one pointer per task leads to the table: `@__blood_task_slot`, four bytes of the static TLS
+/// FreeRTOS carves out of every stack. The variables stay on the heap, so a task that never calls
+/// Blood pays for the pointer alone. The table is word 0, the last index it has room for, then the
+/// address of each variable or null. `%v` is LLVM's record of a variable: its size, its alignment
+/// (never over the 16 bytes `@__wrap_malloc` gives), its index or 0 before any task used it, and its
+/// first bytes, or null for zeros.
+///
+/// Without memory for them there is no state to trap with, so it aborts, as libgcc's does.
+pub fn push_esp_task_locals(mut out: str, link: str, target: LlvmTarget) {
+    for line in [
+        "module asm \".section .tbss.__blood_task_slot,\\22awT\\22,@nobits\"",
+        "module asm \".balign 4\"",
+        "module asm \".type __blood_task_slot, @object\"",
+        "module asm \".size __blood_task_slot, 4\"",
+        "module asm \"__blood_task_slot: .zero 4\"",
+        "module asm \".text\"",
+        "declare void @abort() noreturn nounwind",
+        "declare i32 @pthread_key_delete(i32) nounwind",
+        "@__blood_task_vars = internal global i32 0, align 4",
+        "@__blood_task_key = internal global i32 0, align 4",
+    ] { out.push("$line\n") }
+    ensure_rt_decl(mut out, "@pthread_key_create", "declare i32 @pthread_key_create(ptr, ptr) nounwind")
+    ensure_rt_decl(mut out, "@pthread_setspecific", "declare i32 @pthread_setspecific(i32, ptr) nounwind")
+    let slot = esp_task_slot_ir(target)
+    // Index 0 wraps around to the largest one, so a single comparison sends it to the slow path too.
+    push_ir_fn(mut out, "define ${link}ptr @__wrap___emutls_get_address(ptr %v) #0", [
+        ("entry", [slot.clone(), "%table = load ptr, ptr %slot, align 4", "%none = icmp eq ptr %table, null", "br i1 %none, label %slow, label %index"]),
+        ("index", [
+            "%i_p = getelementptr inbounds i8, ptr %v, i32 8", "%i = load atomic i32, ptr %i_p monotonic, align 4",
+            "%last = load i32, ptr %table, align 4", "%i0 = add i32 %i, -1", "%known = icmp ult i32 %i0, %last",
+            "br i1 %known, label %look, label %slow",
+        ]),
+        ("look", [
+            "%at = getelementptr inbounds ptr, ptr %table, i32 %i", "%p = load ptr, ptr %at, align 4",
+            "%unmade = icmp eq ptr %p, null", "br i1 %unmade, label %slow, label %done",
+        ]),
+        ("done", ["ret ptr %p"]),
+        ("slow", ["%made = tail call ptr @__blood_task_local_make(ptr %v, ptr %slot)", "ret ptr %made"]),
+    ])
+    push_ir_fn(mut out, "define internal ptr @__blood_task_local_make(ptr %v, ptr %slot) cold noinline #0", [
+        ("entry", [
+            "%key_p = alloca i32, align 4", "%i_p = getelementptr inbounds i8, ptr %v, i32 8", "%i_was = load atomic i32, ptr %i_p monotonic, align 4",
+            "%numbered = icmp ne i32 %i_was, 0", "br i1 %numbered, label %table, label %number",
+        ]),
+        // Two tasks may number one variable at once: the first store stands.
+        ("number", [
+            "%n = atomicrmw add ptr @__blood_task_vars, i32 1 monotonic", "%next = add i32 %n, 1",
+            "%cx = cmpxchg ptr %i_p, i32 0, i32 %next monotonic monotonic", "%seen = extractvalue { i32, i1 } %cx, 0",
+            "%won = extractvalue { i32, i1 } %cx, 1", "%i_new = select i1 %won, i32 %next, i32 %seen", "br label %table",
+        ]),
+        ("table", [
+            "%i = phi i32 [ %i_was, %entry ], [ %i_new, %number ]", "%old = load ptr, ptr %slot, align 4",
+            "%first = icmp eq ptr %old, null", "br i1 %first, label %grow, label %measure",
+        ]),
+        ("measure", ["%had = load i32, ptr %old, align 4", "%fits = icmp ule i32 %i, %had", "br i1 %fits, label %room, label %grow"]),
+        ("grow", [
+            "%keep = phi i32 [ 0, %table ], [ %had, %measure ]", "%last = add i32 %i, ${ESP_TASK_TABLE_VARS - 1}", "%words = add i32 %last, 1",
+            "%new = call ptr @__wrap_calloc(i32 %words, i32 4)", "%no_table = icmp eq ptr %new, null", "br i1 %no_table, label %oom, label %fill",
+        ]),
+        ("fill", [
+            "%from = getelementptr inbounds i8, ptr %old, i32 4", "%to = getelementptr inbounds i8, ptr %new, i32 4", "%bytes = shl i32 %keep, 2",
+            "call void @llvm.memcpy.p0.p0.i32(ptr align 4 %to, ptr align 4 %from, i32 %bytes, i1 false)",
+            "store i32 %last, ptr %new, align 4", "store ptr %new, ptr %slot, align 4",
+            "%key_was = load atomic i32, ptr @__blood_task_key acquire, align 4", "%keyed = icmp ne i32 %key_was, 0",
+            "br i1 %keyed, label %bind, label %make_key",
+        ]),
+        ("make_key", [
+            "%rc = call i32 @pthread_key_create(ptr %key_p, ptr @__blood_task_locals_dtor)",
+            "%refused = icmp ne i32 %rc, 0", "br i1 %refused, label %oom, label %share_key",
+        ]),
+        ("share_key", [
+            "%key_new = load i32, ptr %key_p, align 4",
+            "%kx = cmpxchg ptr @__blood_task_key, i32 0, i32 %key_new acq_rel acquire", "%key_seen = extractvalue { i32, i1 } %kx, 0",
+            "%key_won = extractvalue { i32, i1 } %kx, 1", "br i1 %key_won, label %bind, label %drop_key",
+        ]),
+        ("drop_key", ["%gone = call i32 @pthread_key_delete(i32 %key_new)", "br label %bind"]),
+        ("bind", [
+            "%key = phi i32 [ %key_was, %fill ], [ %key_new, %share_key ], [ %key_seen, %drop_key ]",
+            "%bound = call i32 @pthread_setspecific(i32 %key, ptr %new)", "%unbound = icmp ne i32 %bound, 0",
+            "br i1 %unbound, label %oom, label %release",
+        ]),
+        // Only now: until the exit hook holds the new table, a task deleted here gives back the old one.
+        ("release", ["call void @free(ptr %old)", "br label %room"]),
+        ("room", [
+            "%tab = phi ptr [ %old, %measure ], [ %new, %release ]", "%at = getelementptr inbounds ptr, ptr %tab, i32 %i",
+            "%p = load ptr, ptr %at, align 4", "%made = icmp ne ptr %p, null", "br i1 %made, label %have, label %alloc",
+        ]),
+        ("have", ["ret ptr %p"]),
+        ("alloc", [
+            "%size = load i32, ptr %v, align 4", "%var = call ptr @__wrap_malloc(i32 %size)", "%no_var = icmp eq ptr %var, null",
+            "br i1 %no_var, label %oom, label %init",
+        ]),
+        ("init", [
+            "%t_p = getelementptr inbounds i8, ptr %v, i32 12", "%t = load ptr, ptr %t_p, align 4", "%zeros = icmp eq ptr %t, null",
+            "br i1 %zeros, label %zero, label %copy",
+        ]),
+        ("zero", ["call void @llvm.memset.p0.i32(ptr align 16 %var, i8 0, i32 %size, i1 false)", "br label %keep_var"]),
+        ("copy", ["call void @llvm.memcpy.p0.p0.i32(ptr align 16 %var, ptr align 4 %t, i32 %size, i1 false)", "br label %keep_var"]),
+        ("keep_var", ["store ptr %var, ptr %at, align 4", "ret ptr %var"]),
+        ("oom", ["call void @abort()", "unreachable"]),
+    ])
+    // A pthread runs this itself before it ends, and may still call Blood from a later exit hook: with
+    // its slot empty that starts over. Any other task's table comes to whichever task cleans up after
+    // it, whose own slot must stay.
+    push_ir_fn(mut out, "define internal void @__blood_task_locals_dtor(ptr %table) cold noinline #0", [
+        ("entry", [slot, "%mine = load ptr, ptr %slot, align 4", "%own = icmp eq ptr %mine, %table", "br i1 %own, label %empty, label %start"]),
+        ("empty", ["store ptr null, ptr %slot, align 4", "br label %start"]),
+        ("start", ["%last = load i32, ptr %table, align 4", "br label %next"]),
+        ("next", [
+            "%i = phi i32 [ %last, %start ], [ %less, %next ]", "%at = getelementptr inbounds ptr, ptr %table, i32 %i",
+            "%p = load ptr, ptr %at, align 4", "call void @free(ptr %p)", "%less = add i32 %i, -1",
+            "%end = icmp eq i32 %less, 0", "br i1 %end, label %done, label %next",
+        ]),
+        ("done", ["call void @free(ptr %table)", "ret void"]),
+    ])
+}
+
 /// The `bind:` block of `@__blood_arena_thread_attach` on ESP-IDF, which hands the exit hook this
 /// task's block, or takes it back once the task has none.
 ///

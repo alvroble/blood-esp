@@ -21,7 +21,6 @@ add_custom_command(
     VERBATIM)
 add_custom_target(blood_taskdemo DEPENDS "${blood_out}/libtaskdemo.a" "${blood_out}/taskdemo.h")
 add_dependencies(${COMPONENT_LIB} blood_taskdemo)
-# Blood recovers from a trap with `longjmp`, which `esp_rom` replaces on Xtensa chips.
-add_prebuilt_library(taskdemo "${blood_out}/libtaskdemo.a" REQUIRES esp_rom)
+add_prebuilt_library(taskdemo "${blood_out}/libtaskdemo.a")
 target_link_libraries(${COMPONENT_LIB} PRIVATE taskdemo)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${blood_out}")
