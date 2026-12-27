@@ -336,7 +336,10 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 } else {
                     set_arms.push("  store i64 %value, ptr %c$i, align 8\n")
                 }
-                if opts.attach_arena && c.slot == std.rt.STATE_ARENA_BASE {
+                if opts.attach_arena && c.slot == std.rt.STATE_ARENA_BASE && target_is_esp_idf(target) {
+                    // The exit hook there holds the block's address, so a null store reaches it too.
+                    set_arms.push("  call void @__blood_arena_thread_attach()\n")
+                } else if opts.attach_arena && c.slot == std.rt.STATE_ARENA_BASE {
                     set_arms.push("  %ata_nz$i = icmp ne i64 %value, 0\n  br i1 %ata_nz$i, label %s${i}_ata, label %s${i}_done\ns${i}_ata:\n  call void @__blood_arena_thread_attach()\n  br label %s${i}_done\ns${i}_done:\n")
                 }
                 set_arms.push("  ret void\n")

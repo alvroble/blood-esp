@@ -626,3 +626,24 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap an
         assert ir.contains("\"frame-pointer\"=\"none\"") == xtensa
     }
 }
+
+test "ESP-IDF's exit hook frees a task's arena by address, and never through a thread-local" {
+    for target in [LlvmTarget.XtensaEsp32S3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.Riscv32Esp32C3] {
+        let ir = ""
+        write_cdylib_embed_runtime(mut ir, "hidden ", target)
+        let parts = std.text.split(ir, "define ")
+        let dtor = ""
+        let leave = ""
+        for p in parts {
+            if p.contains("void @__blood_arena_thread_dtor(ptr %v)") { dtor = p.clone() }
+            if p.contains("void @blood_thread_leave()") { leave = p.clone() }
+        }
+        assert dtor.contains("call void @free(ptr %v)") && dtor.contains("call void @free(ptr %seg)")
+        assert !dtor.contains("threadlocal") && !dtor.contains("foreign_exit")
+        assert ir.contains("call i32 @pthread_setspecific(i32 %key, ptr %base)")
+        assert leave.contains("@__blood_arena_foreign_exit()\n  call void @__blood_arena_thread_attach()")
+    }
+    let linux = ""
+    write_cdylib_embed_runtime(mut linux, "hidden ", LlvmTarget.X86_64Linux)
+    assert linux.contains("ptr inttoptr (i64 1 to ptr)") && linux.contains("call void @__blood_arena_foreign_exit()")
+}

@@ -121,7 +121,8 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
         out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %claim\n")
         out.push("claim:\n  %kx = cmpxchg ptr @__blood_arena_key_ok, i8 0, i8 1 acq_rel acquire\n  %won = extractvalue { i8, i1 } %kx, 1\n  br i1 %won, label %create, label %retry\n")
         out.push("create:\n  %rc = call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)\n  %ok = icmp eq i32 %rc, 0\n  br i1 %ok, label %created, label %fail\ncreated:\n  store atomic i8 2, ptr @__blood_arena_key_ok release, align 1\n  br label %bind\nfail:\n  store atomic i8 0, ptr @__blood_arena_key_ok release, align 1\n  br label %done\n")
-        out.push("bind:\n  %key = load i32, ptr @__blood_arena_key, align 4\n  %sr = call i32 @pthread_setspecific(i32 %key, ptr $tok)\n  br label %done\n")
+        if target_is_esp_idf(target) { write_esp_arena_attach_bind(mut out) }
+        else { out.push("bind:\n  %key = load i32, ptr @__blood_arena_key, align 4\n  %sr = call i32 @pthread_setspecific(i32 %key, ptr $tok)\n  br label %done\n") }
     }
     out.push("done:\n  ret void\n}\n\n")
 }
@@ -129,8 +130,10 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
 /// `@__blood_arena_thread_dtor`: the thread-exit hook the key calls. The exiting thread still owns
 /// its TLS, so this is `@__blood_arena_foreign_exit` — the one teardown that frees the overflow
 /// chain, the parked spares and the block. Darwin clears the registration mark once that is done, so
-/// a later exit hook that calls back into Blood registers again.
+/// a later exit hook that calls back into Blood registers again. ESP-IDF runs the hook on another
+/// task, so it has one of its own ([[write_esp_arena_dtor]]).
 pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
+    if target_is_esp_idf(target) { write_esp_arena_dtor(mut out, link); return }
     let unmark: str = if target_is_darwin(target) {
         "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  store i8 0, ptr %ap, align 1\n"
     } else { "" }
@@ -158,8 +161,10 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 /// - `i32 blood_cdylib_last_trap(void)` is 1 when the last `@export` call here was refused.
 pub fn write_embed_api(mut out: str, target: LlvmTarget) {
     let dll = embed_dll(target)
+    // The block is gone, so ESP-IDF's exit hook must forget its address.
+    let rebind: str = if target_is_esp_idf(target) { "  call void @__blood_arena_thread_attach()\n" } else { "" }
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
-    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
+    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n${rebind}  ret void\n}\n\n")
     out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
     out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
     out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")

@@ -671,7 +671,7 @@ pub fn emit_sig_binds_objc(sig: blood.Sig) -> bool {
 }
 
 priv fn emit_build_rt_input(prog: blood.query.ClosedBundle, flags: EmitFlags, apple_objc: bool, move target_attrs: compiler.TargetCpuAttrs, move buf_flush_sym: Option<compiler.UnitSym>, move arena_release_sym: Option<compiler.UnitSym>) -> compiler.RtInput {
-    let arena_bytes: u64 = if prog.rt_mode is compiler.RtMode.HostExport { blood.link.ARENA_CAPACITY_BYTES } else { match flags.arena { ArenaUse.Used => blood.link.ARENA_CAPACITY_BYTES, ArenaUse.Absent => 0 } }
+    let arena_bytes: u64 = if prog.rt_mode is compiler.RtMode.HostExport { blood.link.arena_capacity_for(prog.target) } else { match flags.arena { ArenaUse.Used => blood.link.arena_capacity_for(prog.target), ArenaUse.Absent => 0 } }
     compiler.RtInput { target: prog.target.clone(), arena_capacity_bytes: arena_bytes, unchecked_bounds: false, mode: prog.rt_mode, apple_objc, target_attrs, buf_flush_sym, arena_release_sym }
 }
 

@@ -567,7 +567,7 @@ pub fn link_bir_named(units: Vec<LinkUnit>, all: blood.Sigs, consts: Vec<blood.B
     compiler.check_entry(m, m.functions[0].function, abi)?
     frame_string_table(mut m.strings, mut strings_ix, target); ()
     let plan: Option<compiler.AbiPlan> = if library { Option.Some(compiler.AbiPlan { prefix: "", fns: [], handles: [], enums: [] }) } else { Option<compiler.AbiPlan>.None }
-    let w = compiler.BirWire { target: target.clone(), entry_abi: abi, arena_capacity_bytes: if m.uses_arena { ARENA_CAPACITY_BYTES } else { 0 }, unchecked_bounds: false, module: m, library: plan }
+    let w = compiler.BirWire { target: target.clone(), entry_abi: abi, arena_capacity_bytes: if m.uses_arena { arena_capacity_for(target) } else { 0 }, unchecked_bounds: false, module: m, library: plan }
     LinkedBir { wire: w, frames, gaps, row_hashes: std.mem.take(mut hashes.hashes) }
 }
 
@@ -755,3 +755,7 @@ priv fn own_rule_word(rule: blood.prove.OwnRule) -> str {
 
 /// Bytes of each thread's arena block; a region past it chains overflow segments (`std.rt.arena_alloc`).
 pub const ARENA_CAPACITY_BYTES: u64 = std.rt.ARENA_SLAB_BYTES
+
+/// [[ARENA_CAPACITY_BYTES]] for a program built for `target`: far less on ESP-IDF, whose chips have
+/// a few MB for everything.
+pub fn arena_capacity_for(target: str) -> u64 { if target.contains("esp32") { std.rt.ARENA_RTOS_SLAB_BYTES } else { ARENA_CAPACITY_BYTES } }
