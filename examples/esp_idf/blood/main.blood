@@ -92,4 +92,12 @@ pub fn reserve(n: u32) -> u32 {
     v.len().to_u32()
 }
 
+/// Fills a list and reads `list[at]`, which traps past the end while the list is still on the heap.
+@export("blood_pick")
+pub fn pick(n: u32, at: u32) -> u32 {
+    let list: Vec<u32> = []
+    for i in 0..n { list.push(i * 3) }
+    list[at.to_u64()]
+}
+
 pub fn main() {}

@@ -94,6 +94,7 @@ priv fn str_wasm_alloc(n: u64, site: u64) -> (u64, u64) {
     let total: u64 = std.u64.wrapping_add(ncap, BUF_GUARD_BYTES);
     let fresh: u64 = rt_alloc(total);
     if fresh == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) };
+    host_own(fresh);
     buf_heap_bytes_add(total);
     rt_store_u64(fresh, ncap, 0u64);
     (fresh, ncap)

@@ -5,7 +5,7 @@ FreeRTOS and the drivers; Blood adds one static archive and a header.
 
 It covers numbers, text, lists on the heap, errors that Blood handles, and traps. A trap (a bad index,
 an overflow, no memory left) refuses that one call: Blood returns zero, `blood_last_trap_code()` and
-`blood_last_trap_msg()` say why, and the program goes on. Two FreeRTOS tasks then call Blood at once,
+`blood_last_trap_msg()` say why, its heap memory goes back, and the program goes on. Two FreeRTOS tasks then call Blood at once,
 and the heap must end as it began.
 
 Give a task that calls Blood 8 KB of stack, as `sdkconfig.defaults` does for `app_main`.

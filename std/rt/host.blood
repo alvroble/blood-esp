@@ -18,6 +18,8 @@ priv shareable extern service HostSys {
     fn cores() -> u32 = "__blood_host_cores";
     /// Gives up the core for a tick, so tasks of a lower priority run too.
     fn give_way() = "__blood_host_yield";
+    /// Records that the call this task is in holds the block at `addr`, so that a trap frees it.
+    fn own(addr: u64) = "__blood_host_own";
     @c_symbol("blood_rt_pool_entry") fn entry() -> std.ffi.CFn<u64>;
 }
 
@@ -63,6 +65,13 @@ priv fn host_spawn(arg: u64) -> bool {
 
 pub fn host_yield() {
     if std.os.rtos() { provide { HostSys } { HostSys.give_way() } }
+}
+
+/// On an RTOS, records a block some value takes, so that a trap in this `@export` call gives it back.
+/// Never for a block the runtime itself keeps, or one that others share: they outlive the call.
+@inline
+priv fn host_own(addr: u64) {
+    if std.os.rtos() { provide { HostSys } { HostSys.own(addr) } }
 }
 
 /// `bytes` zeroed bytes for the pool page, or `0` when memory ran out.
