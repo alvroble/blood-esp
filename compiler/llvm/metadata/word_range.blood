@@ -1,0 +1,626 @@
+/// Which `u64` values of a function fit the 32-bit registers of the chip it is compiled for.
+/// Blood counts and indexes in `u64`, and LLVM never narrows a 64-bit loop counter, so on a 32-bit
+/// target every counter would take two registers and every compare two branches. This pass proves
+/// upper bounds from constants, casts, container lengths, compares and bounds checks, and
+/// [[compiler.emit_word_op]] writes the proved loads, stores and arithmetic in `i32`.
+namespace compiler;
+
+/// The largest value one 32-bit register holds.
+priv const WORD_MAX: u64 = 4294967295
+
+/// The largest object a 32-bit address space holds in bytes (`PTRDIFF_MAX`, the limit C has too).
+/// A container of non-zero-sized elements is never longer.
+priv const OBJECT_MAX: u64 = 2147483647
+
+/// Sweeps after which a growing bound jumps to the next of `WIDEN_STEPS`, then straight to
+/// `u64::MAX`, then the pass gives up.
+priv const EXACT_SWEEPS: u64 = 3
+priv const STEPPED_SWEEPS: u64 = 12
+priv const MAX_SWEEPS: u64 = 40
+priv const WIDEN_STEPS: [u64; 3] = [2147483647, 4294967295, 8589934591]
+
+/// Blocks times tracked slots past which the pass is not worth its memory.
+priv const WORD_STATE_CAP: u64 = 1048576
+
+/// How deep a compare is traced back through adds and casts to the slots it bounds.
+priv const REFINE_DEPTH: u64 = 4
+
+/// How [[compiler.emit_word_op]] writes one op.
+@derive(Copy)
+pub enum WordOp {
+    /// As every other target writes it.
+    Plain
+    /// Checked arithmetic that cannot overflow at its own width.
+    NoWrap
+    /// `u64` arithmetic or a compare whose operands and result fit `i32`.
+    Word
+    /// A whole-slot load or store of a slot that only ever holds 32 bits.
+    WordSlot
+    /// A store that clamps to `WORD_MAX`, into a slot only read where that cannot be told apart.
+    ClampStore
+}
+
+/// The plan for one function: how to write each op, which slots live in their low 32 bits, and
+/// which of those are parameters to clamp on entry.
+pub struct WordPlan {
+    pub ops: buf<WordOp>,
+    pub slots: Vec<u32> = [],
+    pub clamped_params: Vec<u32> = [],
+    /// Loops whose bounds checks one test before the loop can stand for, by ascending header block.
+    pub guards: Vec<LoopGuard> = [],
+    /// The guard each hoisted op answers to, as (op position, header block), by ascending position.
+    pub guarded: Vec<(u64, u64)> = [],
+}
+
+/// A plan that changes nothing.
+pub fn no_word_plan() -> WordPlan { WordPlan { ops: std.buf.new() } }
+
+/// How `plan` writes the op at `flat`.
+@inline
+pub fn word_op_at(plan: WordPlan, flat: u64) -> WordOp {
+    if flat < plan.ops.len() { plan.ops.get(flat) } else { WordOp.Plain }
+}
+
+/// Whether slots may hold clamped values: only in a function with a loop, which repays the clamp of
+/// a parameter on entry, and not when another emitter reads slots by name.
+@derive(Copy)
+pub enum ClampPolicy { Allow, Forbid }
+
+/// Function-wide tables the sweeps read.
+priv struct WordTables {
+    priv start: buf<u64>
+    priv defs: Vec<Option<CounterDef>>
+    priv block_of: buf<u64>
+    /// Slot id to its column in a state row, or `u64::MAX` when the slot is not tracked.
+    priv column: buf<u64>
+    priv tracked: Vec<u32>
+    /// The largest value the type of each register holds; `u64::MAX` for anything but an unsigned integer.
+    priv reg_type_max: buf<u64>
+}
+
+/// The bounds found so far, and the row of the block being walked.
+priv struct WordState {
+    priv entry: buf<u64>
+    priv reached: buf<bool>
+    priv row: buf<u64>
+    /// Position after the last store to each column in the block being walked, `0` for none.
+    priv stored: buf<u64>
+    priv regs: buf<u64>
+    priv changed: bool = false
+}
+
+priv fn word_type_max(m: BirModule, ty: u32) -> u64 {
+    match unsigned_scalar_of(m, ty) {
+        .Some(sc) => if bit_width(sc) >= 64 { std.u64.MAX } else { (1u64 << bit_width(sc)) - 1 }
+        .None => std.u64.MAX
+    }
+}
+
+priv fn sum_or_max(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn product_or_max(a: u64, b: u64) -> u64 {
+    if a != 0 && b > std.u64.MAX / a { std.u64.MAX } else { a * b }
+}
+
+/// All ones up to the highest set bit of `x`.
+priv fn ones_through(x: u64) -> u64 {
+    let v = x
+    for s in [1u64, 2, 4, 8, 16, 32] { v = v | (v >> s) }
+    v
+}
+
+/// `x` when it fits under `cap`, else `cap`: what arithmetic that wraps at `cap` can reach.
+priv fn within_or_cap(x: u64, cap: u64) -> u64 { if x > cap { cap } else { x } }
+
+priv fn widened(value: u64, sweep: u64) -> u64 {
+    if sweep < EXACT_SWEEPS { return value }
+    if sweep >= STEPPED_SWEEPS { return std.u64.MAX }
+    for s in WIDEN_STEPS { if value <= s { break s } } else { std.u64.MAX }
+}
+
+/// The whole-place slot `op` loads or stores.
+priv fn word_slot_of(op: BirOp) -> Option<u32> {
+    match op {
+        BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } if place.projections.len() == 0 => .Some(place.root)
+        _ => .None
+    }
+}
+
+priv fn column_of(t: WordTables, slot: u32) -> Option<u64> {
+    let at = slot.to_u64()
+    if at < t.column.len() && t.column.get(at) != std.u64.MAX { .Some(t.column.get(at)) } else { .None }
+}
+
+/// The longest container of type `ty`, looking through borrows.
+priv fn container_max(m: BirModule, mut abi: AbiMemo, ty: u32) -> u64 {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { elem } | BirTypeNode.Buf { elem } => object_count(m, mut abi, elem)
+        BirTypeNode.Str => OBJECT_MAX
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => container_max(m, mut abi, elem)
+        _ => std.u64.MAX
+    }
+}
+
+/// How many `elem` fit one object.
+priv fn object_count(m: BirModule, mut abi: AbiMemo, elem: u32) -> u64 {
+    let size = type_size_align(m, mut abi, elem).size
+    if size == 0 { std.u64.MAX } else { OBJECT_MAX / size }
+}
+
+priv fn const_value(t: WordTables, ops: Vec<BirOp>, reg: u32) -> Option<u64> {
+    match t.defs[reg.to_u64()] {
+        .Some(d) => unsigned_const(ops[d.flat])
+        .None => .None
+    }
+}
+
+/// The value of an unsigned integer constant op.
+priv fn unsigned_const(op: BirOp) -> Option<u64> {
+    match op {
+        BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } if unroll_unsigned_scalar(scalar) => .Some(bits)
+        _ => .None
+    }
+}
+
+/// The largest result of `op` over unsigned operands up to `a` and `b`, at a type holding `cap`.
+priv fn binary_max(op: BirBinOp, a: u64, b: u64, rhs_const: Option<u64>, cap: u64) -> u64 {
+    match op {
+        BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntAddWrap => within_or_cap(sum_or_max(a, b), cap)
+        BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap | BirBinOp.IntMulWrap => within_or_cap(product_or_max(a, b), cap)
+        BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap => a
+        BirBinOp.IntDivChecked | BirBinOp.IntDivNonZero => if rhs_const is .Some(d) && d > 0 { a / d } else { a }
+        BirBinOp.IntRemChecked | BirBinOp.IntRemNonZero => if b > 0 && b - 1 < a { b - 1 } else { a }
+        BirBinOp.BitAnd => std.num.min(a, b)
+        BirBinOp.BitOr | BirBinOp.BitXor => ones_through(a | b)
+        BirBinOp.ShrChecked | BirBinOp.ShrInRange => if rhs_const is .Some(s) && s < 64 { a >> s } else { a }
+        BirBinOp.ShrWrap => a
+        BirBinOp.ShlChecked | BirBinOp.ShlInRange => if rhs_const is .Some(s) && s < 63 {
+            within_or_cap(product_or_max(a, 1u64 << s), cap)
+        } else { cap }
+        _ => cap
+    }
+}
+
+/// The largest value of the register `op` defines, given the bounds in `st`.
+priv fn op_max(f: BirFunction, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, t: WordTables, st: WordState, op: BirOp, cap: u64) -> u64 {
+    match op {
+        BirOp.Const { .. } => unsigned_const(op) ?? cap
+        BirOp.Copy { src, .. } => std.num.min(st.regs.get(src.to_u64()), cap)
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => match column_of(t, place.root) {
+            .Some(k) => std.num.min(st.row.get(k), cap)
+            .None => cap
+        }
+        BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } => if unsigned_scalar_of(m, operand_ty) is .Some {
+            binary_max(bin, st.regs.get(lhs.to_u64()), st.regs.get(rhs.to_u64()), const_value(t, ops, rhs), cap)
+        } else { cap }
+        BirOp.Cast { src_ty, kind: BirCastKind.IntExtendUnsigned | BirCastKind.IntTrunc, src, .. } => if unsigned_scalar_of(m, src_ty) is .Some {
+            within_or_cap(st.regs.get(src.to_u64()), cap)
+        } else { cap }
+        BirOp.Unary { op: BirUnaryOp.TrailingZeros | BirUnaryOp.LeadingZeros | BirUnaryOp.PopCount, .. } => std.num.min(64, cap)
+        BirOp.SliceLen { place, .. } | BirOp.BufLen { source: BirBufRead.Place { place }, .. } => std.num.min(container_max(m, mut abi, place_type(f, place)), cap)
+        BirOp.StrLen { .. } => std.num.min(OBJECT_MAX, cap)
+        _ => cap
+    }
+}
+
+/// Lowers the bounds of the slots register `reg` was computed from in the block at `base`, now that
+/// `reg <= limit` is known: through loads not stored over since, casts, and arithmetic that cannot wrap.
+priv fn refine_reg(ops: Vec<BirOp>, t: WordTables, mut st: WordState, base: u64, reg: u32, limit: u64, depth: u64) {
+    if depth == 0 { return }
+    let .Some(d) = t.defs[reg.to_u64()] else { return }
+    if d.flat < base || t.start.get(d.block) != base { return }
+    match ops[d.flat] {
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => if column_of(t, place.root) is .Some(k) {
+            if st.stored.get(k) <= d.flat && limit < st.row.get(k) { st.row.set(k, limit) }
+        }
+        BirOp.Copy { src, .. } | BirOp.Cast { kind: BirCastKind.IntExtendUnsigned, src, .. } => refine_reg(ops, t, mut st, base, src, limit, depth - 1)
+        BirOp.Binary { op: BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap, lhs, rhs, .. } => {
+            let l = const_value(t, ops, lhs) ?? 0
+            let r = const_value(t, ops, rhs) ?? 0
+            refine_reg(ops, t, mut st, base, lhs, if r > limit { 0 } else { limit - r }, depth - 1)
+            refine_reg(ops, t, mut st, base, rhs, if l > limit { 0 } else { limit - l }, depth - 1)
+        }
+        _ => ()
+    }
+}
+
+/// The registers an op just used as an in-range index, with the largest index the element allows.
+priv fn refine_indexes(m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, t: WordTables, mut st: WordState, base: u64, op: BirOp) {
+    match op {
+        BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => for p in place.projections {
+            if p is BirProj.Index { index, elem_ty, .. } {
+                let count = object_count(m, mut abi, elem_ty)
+                if count != std.u64.MAX && count > 0 { refine_reg(ops, t, mut st, base, index, count - 1, REFINE_DEPTH) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Applies `lhs < rhs` (`strict`) or `lhs <= rhs` to the slots behind `lhs`.
+priv fn refine_below(ops: Vec<BirOp>, t: WordTables, mut st: WordState, base: u64, lhs: u32, rhs: u32, strict: u64) {
+    let top = st.regs.get(rhs.to_u64())
+    refine_reg(ops, t, mut st, base, lhs, if top >= strict { top - strict } else { 0 }, REFINE_DEPTH)
+}
+
+/// Applies what a branch on `cond` proves on the edge where it is `holds`.
+priv fn refine_edge(m: BirModule, ops: Vec<BirOp>, t: WordTables, mut st: WordState, base: u64, cond: u32, holds: bool) {
+    let .Some(d) = t.defs[cond.to_u64()] else { return }
+    if d.flat < base || t.start.get(d.block) != base { return }
+    let BirOp.Binary { operand_ty, op, lhs, rhs, .. } = ops[d.flat] else { return }
+    if unsigned_scalar_of(m, operand_ty) is .None { return }
+    match op {
+        BirBinOp.Lt => if holds { refine_below(ops, t, mut st, base, lhs, rhs, 1) } else { refine_below(ops, t, mut st, base, rhs, lhs, 0) }
+        BirBinOp.Le => if holds { refine_below(ops, t, mut st, base, lhs, rhs, 0) } else { refine_below(ops, t, mut st, base, rhs, lhs, 1) }
+        BirBinOp.Gt => if holds { refine_below(ops, t, mut st, base, rhs, lhs, 1) } else { refine_below(ops, t, mut st, base, lhs, rhs, 0) }
+        BirBinOp.Ge => if holds { refine_below(ops, t, mut st, base, rhs, lhs, 0) } else { refine_below(ops, t, mut st, base, lhs, rhs, 1) }
+        BirBinOp.Eq if holds => {
+            refine_below(ops, t, mut st, base, lhs, rhs, 0)
+            refine_below(ops, t, mut st, base, rhs, lhs, 0)
+        }
+        BirBinOp.Ne if !holds => {
+            refine_below(ops, t, mut st, base, lhs, rhs, 0)
+            refine_below(ops, t, mut st, base, rhs, lhs, 0)
+        }
+        _ => ()
+    }
+}
+
+/// Joins the current row into block `to`. `sweep` widens what grows, and is `0` on an edge that goes
+/// forward: every cycle has one that does not, and widening elsewhere would undo what a branch proved.
+priv fn join_row(mut st: WordState, to: u64, width: u64, sweep: u64) {
+    if !st.reached.get(to) { st.reached.set(to, true); st.changed = true }
+    for k in 0..width {
+        let old = st.entry.get(to * width + k)
+        let new = st.row.get(k)
+        if new > old { st.entry.set(to * width + k, widened(new, sweep)); st.changed = true }
+    }
+}
+
+/// Walks block `b` from its entry row, updating register bounds and `st.row`.
+priv fn sweep_block(f: BirFunction, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, t: WordTables, mut st: WordState, b: u64) {
+    let width = t.tracked.len()
+    for k in 0..width { st.row.set(k, st.entry.get(b * width + k)); st.stored.set(k, 0) }
+    let base = t.start.get(b)
+    for j in 0..f.blocks[b].insts.len() {
+        let op = ops[base + j]
+        let (first, second) = op_defs(op)
+        if first is .Some(dst) {
+            let cap = t.reg_type_max.get(dst.to_u64())
+            let value = if second is .Some { cap } else { op_max(f, m, mut abi, ops, t, st, op, cap) }
+            if value > st.regs.get(dst.to_u64()) { st.regs.set(dst.to_u64(), value); st.changed = true }
+        }
+        if second is .Some(dst) { st.regs.set(dst.to_u64(), t.reg_type_max.get(dst.to_u64())) }
+        if op is BirOp.StorePlace { src, .. } && word_slot_of(op) is .Some(slot) && column_of(t, slot) is .Some(k) {
+            st.row.set(k, st.regs.get(src.to_u64()))
+            st.stored.set(k, base + j + 1)
+        }
+        refine_indexes(m, mut abi, ops, t, mut st, base, op)
+    }
+}
+
+/// Carries the row at the end of block `b` into its successors.
+priv fn sweep_edges(f: BirFunction, m: BirModule, ops: Vec<BirOp>, t: WordTables, mut st: WordState, ids: BlockIdMap, place_of: buf<u64>, b: u64, sweep: u64) {
+    let width = t.tracked.len()
+    if f.blocks[b].term is BirTerminator.Branch { cond, then_bb, else_bb, .. } && then_bb != else_bb {
+        let saved = std.buf.filled(width, 0u64)
+        for k in 0..width { saved.set(k, st.row.get(k)) }
+        for holds in [true, false] {
+            for k in 0..width { st.row.set(k, saved.get(k)) }
+            refine_edge(m, ops, t, mut st, t.start.get(b), cond, holds)
+            if block_dense_index(ids, if holds { then_bb } else { else_bb }) is .Some(to) { join_row(mut st, to, width, if place_of.get(to) > place_of.get(b) { 0 } else { sweep }) }
+        }
+        return
+    }
+    let succs: Vec<u32> = []
+    term_push_succs(f.blocks[b].term, mut succs)
+    for s in succs {
+        if block_dense_index(ids, s) is .Some(to) { join_row(mut st, to, width, if place_of.get(to) > place_of.get(b) { 0 } else { sweep }) }
+    }
+}
+
+/// The unsigned scalar slots only whole loads and stores touch, and every table over them.
+priv fn word_tables(f: BirFunction, m: BirModule, ops: Vec<BirOp>) -> WordTables {
+    let start = block_starts(f)
+    let (defs, block_of) = all_reg_defs(f, ops, start)
+    let locals = plain_scalar_slots(f, ops)
+    let params = plain_scalar_slots(f, ops, SlotKindScope.Param)
+    let column = std.buf.filled(f.slots.len(), std.u64.MAX)
+    let tracked: Vec<u32> = []
+    for i in 0..f.slots.len() {
+        if (locals.get(i) || params.get(i)) && unsigned_scalar_of(m, f.slots[i].ty) is .Some && f.slots[i].id.to_u64() == i {
+            column.set(i, tracked.len())
+            tracked.push(i.to_u32())
+        }
+    }
+    let reg_type_max = std.buf.filled(f.reg_types.len(), std.u64.MAX)
+    for r in 0..f.reg_types.len() { reg_type_max.set(r, word_type_max(m, f.reg_types[r])) }
+    WordTables { start, defs, block_of, column, tracked, reg_type_max }
+}
+
+priv fn is_param_slot(f: BirFunction, slot: u32) -> bool {
+    !(f.slots[slot.to_u64()].kind is BirSlotKind.Local | BirSlotKind.Temp)
+}
+
+/// The blocks control can reach, each before the blocks after it except along loop back edges, so
+/// one sweep carries a bound through every nested loop.
+priv fn flow_order(f: BirFunction, ids: BlockIdMap) -> Vec<u64> {
+    let seen = std.buf.filled(f.blocks.len(), false)
+    seen.set(0, true)
+    // Each entry is a block and whether its successors were already pushed.
+    let todo: Vec<(u64, bool)> = [(0, false)]
+    let order: Vec<u64> = []
+    let succs: Vec<u32> = []
+    while todo.len() > 0 {
+        let top = todo.len() - 1
+        let (b, expanded) = todo[top]
+        todo.truncate(top)
+        if expanded { order.push(b); continue }
+        todo.push((b, true))
+        succs.clear()
+        term_push_succs(f.blocks[b].term, mut succs)
+        for s in succs {
+            if block_dense_index(ids, s) is .Some(to) && !seen.get(to) { seen.set(to, true); todo.push((to, false)) }
+        }
+    }
+    order.reverse()
+    order
+}
+
+/// Sweeps the function until no bound grows, or answers `None` when it does not settle.
+priv fn settle_words(f: BirFunction, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, t: WordTables) -> Option<WordState> {
+    let nb = f.blocks.len()
+    let width = t.tracked.len()
+    let st = WordState {
+        entry: std.buf.filled(nb * width, 0u64), reached: std.buf.filled(nb, false), row: std.buf.filled(width, 0u64),
+        stored: std.buf.filled(width, 0u64), regs: std.buf.filled(f.reg_types.len(), 0u64),
+    }
+    st.reached.set(0, true)
+    for k in 0..width {
+        if is_param_slot(f, t.tracked[k]) { st.entry.set(k, word_type_max(m, f.slots[t.tracked[k].to_u64()].ty)) }
+    }
+    let ids = block_id_map(f.blocks)
+    let order = flow_order(f, ids)
+    let place_of = std.buf.filled(nb, 0u64)
+    for i in 0..order.len() { place_of.set(order[i], i) }
+    for sweep in 0..MAX_SWEEPS {
+        st.changed = false
+        for b in order {
+            if !st.reached.get(b) { continue }
+            sweep_block(f, m, mut abi, ops, t, mut st, b)
+            sweep_edges(f, m, ops, t, mut st, ids, place_of, b, sweep)
+        }
+        if !st.changed { return .Some(st) }
+    }
+    .None
+}
+
+priv fn is_u64_ty(m: BirModule, ty: u32) -> bool { unsigned_scalar_of(m, ty) is .Some(sc) && bit_width(sc) == 64 }
+
+/// Whether clamping `reg` to `WORD_MAX` changes no answer of `op`, which reads it: a compare whose
+/// other side cannot tell `WORD_MAX` from anything larger, or an index of a container, whose bounds
+/// check refuses both (a 32-bit target's trap does not print the index).
+priv fn clamp_unseen(m: BirModule, st: WordState, op: BirOp, reg: u32) -> bool {
+    match op {
+        BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } => {
+            if !is_u64_ty(m, operand_ty) || lhs == rhs { return false }
+            let other = st.regs.get(if lhs == reg { rhs.to_u64() } else { lhs.to_u64() })
+            match bin {
+                BirBinOp.Lt | BirBinOp.Ge => if lhs == reg { other <= WORD_MAX } else { other < WORD_MAX }
+                BirBinOp.Gt | BirBinOp.Le => if rhs == reg { other <= WORD_MAX } else { other < WORD_MAX }
+                BirBinOp.Eq | BirBinOp.Ne => other < WORD_MAX
+                _ => false
+            }
+        }
+        BirOp.LoadPlace { place, .. } => clamped_index_ok(place)
+        BirOp.StorePlace { place, src } if src != reg => clamped_index_ok(place)
+        _ => false
+    }
+}
+
+/// Whether every index in `place` is checked where it is used, against a length under `WORD_MAX`.
+priv fn clamped_index_ok(place: BirPlace) -> bool {
+    for p in place.projections { if p is BirProj.Index { bounds, .. } && !(bounds is Bounds.Checked) { break false } } else { true }
+}
+
+/// How each tracked `u64` slot may be kept in 32 bits.
+@derive(Copy)
+priv enum SlotWidth { Full, Word, Clamped }
+
+/// Decides each tracked slot's width from the bounds stored into it and read out of it.
+priv fn slot_widths(f: BirFunction, m: BirModule, ops: Vec<BirOp>, t: WordTables, st: WordState, usable: buf<bool>, clamp: ClampPolicy) -> buf<SlotWidth> {
+    let widths = std.buf.filled(t.tracked.len(), SlotWidth.Word)
+    for k in 0..t.tracked.len() {
+        let slot = t.tracked[k]
+        if !is_u64_ty(m, f.slots[slot.to_u64()].ty) || !usable.get(slot.to_u64()) { widths.set(k, SlotWidth.Full) }
+        else if is_param_slot(f, slot) { widths.set(k, if clamp is .Allow { SlotWidth.Clamped } else { SlotWidth.Full }) }
+    }
+    // Registers holding a value a clamped slot would change, by the column they were loaded from.
+    let from = std.buf.filled(f.reg_types.len(), std.u64.MAX)
+    for op in ops {
+        if word_slot_of(op) is .Some(slot) && column_of(t, slot) is .Some(k) {
+            match op {
+                BirOp.StorePlace { src, .. } => if st.regs.get(src.to_u64()) > WORD_MAX && widths.get(k) is .Word {
+                    widths.set(k, if clamp is .Allow { SlotWidth.Clamped } else { SlotWidth.Full })
+                }
+                BirOp.LoadPlace { dst, .. } => if st.regs.get(dst.to_u64()) > WORD_MAX { from.set(dst.to_u64(), k) }
+                _ => ()
+            }
+        }
+    }
+    let reads: Vec<u32> = []
+    // Copies from one clamped slot to another, as (source column, destination column).
+    let copies: Vec<(u64, u64)> = []
+    for op in ops {
+        reads.clear()
+        op_push_reads(op, mut reads)
+        for r in reads {
+            let k = from.get(r.to_u64())
+            if k == std.u64.MAX || clamp_unseen(m, st, op, r) { continue }
+            if op is BirOp.StorePlace { src, .. } && src == r && word_slot_of(op) is .Some(slot) && column_of(t, slot) is .Some(to) {
+                copies.push((k, to))
+            } else { widths.set(k, SlotWidth.Full) }
+        }
+    }
+    for b in f.blocks {
+        let read = match b.term {
+            BirTerminator.Branch { cond: r, .. } | BirTerminator.Switch { discr: r, .. } | BirTerminator.Return { value: r, .. } => r
+            _ => continue
+        }
+        let k = from.get(read.to_u64())
+        if k != std.u64.MAX { widths.set(k, SlotWidth.Full) }
+    }
+    for _pass in 0..copies.len() {
+        let changed = false
+        for (k, to) in copies {
+            if widths.get(to) is .Full && !(widths.get(k) is .Full) { widths.set(k, SlotWidth.Full); changed = true }
+        }
+        if !changed { break }
+    }
+    widths
+}
+
+/// How to write one scalar op whose operand and result bounds are in `st`.
+priv fn binary_word_op(m: BirModule, st: WordState, op: BirOp) -> WordOp {
+    let BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } = op else { return WordOp.Plain }
+    let .Some(sc) = unsigned_scalar_of(m, operand_ty) else { return WordOp.Plain }
+    let a = st.regs.get(lhs.to_u64())
+    let b = st.regs.get(rhs.to_u64())
+    let wide = bit_width(sc) == 64
+    let small = wide && a <= WORD_MAX && b <= WORD_MAX
+    let cap = word_type_max(m, operand_ty)
+    match bin {
+        BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap => {
+            let mul: bool = bin is BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap
+            // `MAX` stands for any overflow, so a sum that is exactly `MAX` stays checked.
+            let top = if mul { product_or_max(a, b) } else { sum_or_max(a, b) }
+            if small && top <= WORD_MAX { WordOp.Word } else if top < cap { WordOp.NoWrap } else { WordOp.Plain }
+        }
+        BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap
+        | BirBinOp.Eq | BirBinOp.Ne | BirBinOp.Lt | BirBinOp.Le | BirBinOp.Gt | BirBinOp.Ge => if small { WordOp.Word } else { WordOp.Plain }
+        _ => WordOp.Plain
+    }
+}
+
+/// Plans `f` for a chip with 32-bit registers. `usable` names the slots with an entry cell of
+/// their own, the only ones whose width may change.
+pub fn plan_words(f: BirFunction, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, usable: buf<bool>, clamp: ClampPolicy) -> WordPlan {
+    if f.blocks.len() == 0 { return no_word_plan() }
+    let t = word_tables(f, m, ops)
+    if t.tracked.len() * f.blocks.len() > WORD_STATE_CAP { return no_word_plan() }
+    let .Some(st) = settle_words(f, m, mut abi, ops, t) else { return no_word_plan() }
+    let widths = slot_widths(f, m, ops, t, st, usable, clamp)
+    let plan = WordPlan { ops: std.buf.filled(ops.len(), WordOp.Plain) }
+    for k in 0..t.tracked.len() {
+        if widths.get(k) is .Full { continue }
+        plan.slots.push(t.tracked[k])
+        if is_param_slot(f, t.tracked[k]) { plan.clamped_params.push(t.tracked[k]) }
+    }
+    for i in 0..ops.len() {
+        if !st.reached.get(t.block_of.get(i)) { continue }
+        if word_slot_of(ops[i]) is .Some(slot) && column_of(t, slot) is .Some(k) && !(widths.get(k) is .Full) {
+            plan.ops.set(i, WordOp.WordSlot)
+            match ops[i] {
+                BirOp.LoadPlace { dst, .. } => st.regs.set(dst.to_u64(), std.num.min(st.regs.get(dst.to_u64()), WORD_MAX))
+                BirOp.StorePlace { src, .. } => if st.regs.get(src.to_u64()) > WORD_MAX { plan.ops.set(i, WordOp.ClampStore) }
+                _ => ()
+            }
+        }
+    }
+    for i in 0..ops.len() {
+        if st.reached.get(t.block_of.get(i)) && ops[i] is BirOp.Binary { .. } { plan.ops.set(i, binary_word_op(m, st, ops[i])) }
+    }
+    plan_loop_guards(f, m, ops, t, st, usable, mut plan)
+    plan
+}
+
+/// The slots of `fe` a word plan may narrow: entry cells no lifetime marker resets.
+priv fn word_usable_slots(fe: FnEmitter, lifetimes: Vec<LifetimeMark>) -> buf<bool> {
+    let usable = std.buf.filled(fe.frame.slots.len(), false)
+    for i in 0..usable.len() {
+        if fe.frame.slots[i] is SlotStorage.Ptr { name } && name.starts_with("%slot_") { usable.set(i, true) }
+    }
+    for mark in lifetimes { if mark.target is .Slot { id } { usable.set(id.to_u64(), false) } }
+    usable
+}
+
+/// Zeroes the high half of every narrowed slot, so a whole 64-bit load still reads its value.
+priv fn emit_word_slots(mut out: str, fe: FnEmitter, plan: WordPlan) {
+    for slot in plan.slots {
+        let id = ir_id("", slot.to_u64())
+        inst_ir1(mut out, fe, "  %slot_~0.hi = getelementptr inbounds i8, ptr %slot_~0, i32 4", id)
+        inst_ir1(mut out, fe, "  store i32 0, ptr %slot_~0.hi, align 4", id)
+    }
+}
+
+/// Clamps the parameters `plan` narrows, once their arguments are in their slots.
+priv fn emit_word_params(mut out: str, mut fe: FnEmitter, plan: WordPlan) {
+    for slot in plan.clamped_params {
+        let id = ir_id("", slot.to_u64())
+        inst_ir1(mut out, fe, "  %slot_~0.arg = load i64, ptr %slot_~0, align 8", id)
+        emit_clamped_store(mut out, mut fe, "%slot_${slot}.arg", ir_id("%slot_", slot.to_u64()))
+        inst_ir1(mut out, fe, "  store i32 0, ptr %slot_~0.hi, align 4", id)
+    }
+}
+
+/// Stores the `i64` `value`, or `WORD_MAX` if it is larger, as the low 32 bits of `ptr`.
+priv fn emit_clamped_store(mut out: str, mut fe: FnEmitter, value: str, ptr: str) {
+    let n = ir_id("", fresh_tmp(mut fe))
+    inst_ir2(mut out, fe, "  %wch_~0 = lshr i64 ~1, 32", n, value)
+    inst_ir1(mut out, fe, "  %wcw_~0 = trunc i64 %wch_~0 to i32", n)
+    inst_ir1(mut out, fe, "  %wcb_~0 = icmp ne i32 %wcw_~0, 0", n)
+    inst_ir2(mut out, fe, "  %wct_~0 = trunc i64 ~1 to i32", n, value)
+    inst_ir1(mut out, fe, "  %wcs_~0 = select i1 %wcb_~0, i32 -1, i32 %wct_~0", n)
+    emit_opaque_word(mut out, fe, "%wcv_$n", "%wcs_$n")
+    inst_ir2(mut out, fe, "  store i32 %wcv_~0, ptr ~1, align 8", n, ptr)
+}
+
+/// Writes the op at `at` in 32 bits when the plan proved it fits, and answers whether it did.
+pub fn emit_word_op(mut out: str, mut fe: FnEmitter, plan: WordPlan, op: BirOp, at: u64) -> bool {
+    let how = word_op_at(plan, at)
+    match op {
+        BirOp.LoadPlace { dst, place } if how is .WordSlot => {
+            let d = reg_ssa(fe, dst)
+            if !d.starts_with("%r_") { return false }
+            inst_ir2(mut out, fe, "  ~0.w = load i32, ptr ~1, align 8", d, ir_id("%slot_", place.root.to_u64()))
+            inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", d)
+            true
+        }
+        BirOp.StorePlace { place, src } if how is .WordSlot => {
+            let n = ir_id("", fresh_tmp(mut fe))
+            inst_ir2(mut out, fe, "  %wst_~0 = trunc i64 ~1 to i32", n, reg_ssa(fe, src))
+            inst_ir2(mut out, fe, "  store i32 %wst_~0, ptr ~1, align 8", n, ir_id("%slot_", place.root.to_u64()))
+            true
+        }
+        BirOp.StorePlace { place, src } if how is .ClampStore => {
+            emit_clamped_store(mut out, mut fe, reg_ssa(fe, src), ir_id("%slot_", place.root.to_u64()))
+            true
+        }
+        BirOp.Binary { dst, op: bin, lhs, rhs, .. } if how is .Word => {
+            let d = reg_ssa(fe, dst)
+            if !d.starts_with("%r_") { return false }
+            let n = fresh_tmp(mut fe)
+            let l = "%wl_$n"
+            let r = "%wr_$n"
+            inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", l, reg_ssa(fe, lhs))
+            inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", r, reg_ssa(fe, rhs))
+            let arith: bool = bin is BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap | BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap
+            let into: str = if arith { "${d}.w" } else { d.clone() }
+            emit_binary(mut out, mut fe, without_overflow_check(bin), BinOperands { ty: "i32", sc: BirScalar.U32, d: into, l, r })
+            if arith { inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", d) }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The unchecked form of an add or multiply the plan proved in range; anything else as it is.
+priv fn without_overflow_check(op: BirBinOp) -> BirBinOp {
+    match op {
+        BirBinOp.IntAddChecked => BirBinOp.IntAddNoWrap
+        BirBinOp.IntMulChecked => BirBinOp.IntMulNoWrap
+        _ => op
+    }
+}

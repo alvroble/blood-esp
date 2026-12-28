@@ -367,6 +367,22 @@ priv fn push_term_tre(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: 
             let val = reg_ssa(fe, value)
             let nid = ir_id("", n)
             inst_ir3(mut out, fe, "  %tre_ra_~0 = load ~1, ptr %__tre_acc, align ~2", nid, ty, ir_id("", al))
+            if branches_on_overflow(fe.target) {
+                inst_ir1(mut out, fe, "  %tre_ro0_~0 = load i32, ptr %__tre_ovf, align 4", nid)
+                emit_opaque_word(mut out, fe, "%tre_rw_$n", "%tre_ro0_$n")
+                inst_ir1(mut out, fe, "  %tre_ro1_~0 = icmp ne i32 %tre_rw_~0, 0", nid)
+                inst_ir2(mut out, fe, "  br i1 %tre_ro1_~0, label %tre_trap_~0, label %tre_sum_~0~1", nid, cold_branch_prof(ColdEdge.Then))
+                push_ir_label_id(mut out, "tre_sum_", n)
+                inst_ir3(mut out, fe, "  %tre_rn_~0 = xor ~1 ~2, -1", nid, ty, val)
+                inst_ir2(mut out, fe, "  %tre_rb_~0 = icmp ugt ~1 %tre_ra_~0, %tre_rn_~0", nid, ty)
+                inst_ir2(mut out, fe, "  br i1 %tre_rb_~0, label %tre_trap_~0, label %tre_ok_~0~1", nid, cold_branch_prof(ColdEdge.Then))
+                push_ir_label_id(mut out, "tre_trap_", n)
+                push_body_trap(mut out, mut fe, tre.origin, BirTrapKind.IntegerOverflow)
+                push_ir_label_id(mut out, "tre_ok_", n)
+                inst_ir3(mut out, fe, "  %tre_rs_~0 = add nuw ~1 %tre_ra_~0, ~2", nid, ty, val)
+                push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, "tre_ok_${n}", "%tre_rs_${n}", llvm_value_ty(av), mut ret)?
+                return
+            }
             inst_ir3(mut out, fe, "  %tre_rp_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_ra_~0, ~1 ~2)", nid, ty, val)
             inst_ir2(mut out, fe, "  %tre_rs_~0 = extractvalue { ~1, i1 } %tre_rp_~0, 0", nid, ty)
             inst_ir2(mut out, fe, "  %tre_rb_~0 = extractvalue { ~1, i1 } %tre_rp_~0, 1", nid, ty)

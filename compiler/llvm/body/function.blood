@@ -46,6 +46,7 @@ pub fn slice_len_assumes(mut out: str, mut fe: FnEmitter, abi: FnAbi, ptr: PtrWi
                 let len_name: str = "%arg_"
                 len_name.push_u64(i)
                 len_name.push("_len")
+                if elem_size > 0 && loads_32_bit_lens(fe) { narrow_slice_len(mut out, mut fe, i, len_name); continue }
                 let slen = ir_id("%slen_", i)
                 inst_ir3(mut out, fe, "  ~0 = icmp ule i64 ~1, ~2", slen, len_name, ir_id("", max))
                 inst_ir1(mut out, fe, "  call void @llvm.assume(i1 ~0)", slen)
@@ -53,6 +54,19 @@ pub fn slice_len_assumes(mut out: str, mut fe: FnEmitter, abi: FnAbi, ptr: PtrWi
             ParamAbi.Scalar { .. } | ParamAbi.Coerced | ParamAbi.AggregateByMovePtr { .. } | ParamAbi.RefPtr { .. } => ()
         }
     }
+}
+
+/// Rebinds slice parameter `i`'s length to its low 32 bits, zero-extended, in place of the assume:
+/// LLVM does not use one when it splits a 64-bit compare over two registers
+/// ([[compiler.loads_32_bit_lens]]), and with one it would fold the extension away.
+priv fn narrow_slice_len(mut out: str, mut fe: FnEmitter, i: u64, len_name: str) {
+    let low = "%slenw_$i"
+    inst_ir2(mut out, fe, "  ~0.w = trunc i64 ~1 to i32", low, len_name)
+    inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", low)
+    for k in 0..fe.frame.slots.len() {
+        if fe.frame.slots[k] is SlotStorage.SsaSlice { ptr, len } && len == len_name { fe.frame.slots[k] = SlotStorage.SsaSlice { ptr: ptr.clone(), len: low.clone() } }
+    }
+    for k in 0..fe.frame.regs.len() { if fe.frame.regs[k] == len_name { fe.frame.regs[k] = low.clone() } }
 }
 
 /// A scalar constant's register is bound to its literal's text before the walk, exactly as
@@ -288,7 +302,12 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
+    let by_name: bool = tre.active || loop_idioms.len() != 0u64 || tri.preheaders.len() != 0u64 || tri.outer_trims.len() != 0u64 || run.state.divisions.len() != 0u64
+    let clamp = if by_name || run.state.cycles.on_cycle.len() == 0u64 { ClampPolicy.Forbid } else { ClampPolicy.Allow }
+    let words = if cont_on || !loads_32_bit_lens(run.state) { no_word_plan() } else { plan_words(f, m, mut e.memo.abi, ops, word_usable_slots(run.state, homes.lifetimes), clamp) }
+    emit_word_slots(mut e.out, run.state, words)
     fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots)
+    emit_word_params(mut e.out, mut run.state, words)
     let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
         dwarf_variables(mut e, m, c, run.state.frame.slots, homes.slots, src, sp)
     } else { [] }
@@ -308,6 +327,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         latch,
         lifetimes: homes.lifetimes,
         nowrap_adds: cscan.bits,
+        words,
         nofull_pushes,
         wide_muls,
         loop_idioms,
@@ -500,6 +520,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
             run.state.cow_active.clear()
         }
         if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
+        if run.flow.words.guards.len() > 0 { emit_loop_guard(mut e.out, mut run.state, m, run.ctx.f, run.flow.words, b) }
         for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
         while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
             tri_pre_cursor += 1u64
@@ -648,10 +669,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                             run.state.cont_call = Option.Some(move ac)
                         }
                     }
-                    match run.ctx.f.blocks[b].insts[j].ownership {
+                    if run.flow.words.guarded.len() > 0 { run.state.bounds_guard = loop_guard_at(run.flow.words, next) }
+                    if !emit_word_op(mut e.out, mut run.state, run.flow.words, run.ops[next], next) { match run.ctx.f.blocks[b].insts[j].ownership {
                         Option.None => if !(run.ops[next] is BirOp.LoadPlace { dst, .. } && def_elided(run.state, dst)) { push_walk_op(mut e, mut run, m, next)? }
                         Option.Some(value) => if !elided_read(run.state, value) { emit_solved_op(mut e.out, mut run.state, run.ctx, m, mut e.memo, value)? }
-                    }
+                    } }
                     if cont_hit_park {
                         if std.mem.replace(mut run.state.cont_call, Option<ContActiveCall>.None) is Option.Some(ac) {
                             cont_emit_post_call_split(mut e.out, mut run.state, run.ctx, m, mut e.memo, ac, Option.None)?
@@ -803,7 +825,9 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
                 push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
             }
         }
-        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulChecked, lhs, rhs } if word_op_at(run.flow.words, at) is .NoWrap =>
+            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulNoWrap, lhs, rhs })?
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) || word_op_at(run.flow.words, at) is .NoWrap =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {
             if wide_mul_role(run.flow.wide_muls, at) is .Some(role) {
@@ -1372,8 +1396,13 @@ priv fn emit_tre_entry(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
     let al_s = ir_id("", tre.align)
     inst_ir2(mut out, fe, "  %__tre_acc = alloca ~0, align ~1", tre.llvm_ty, al_s)
     inst_ir2(mut out, fe, "  store ~0 0, ptr %__tre_acc, align ~1", tre.llvm_ty, al_s)
-    inst_push(mut out, fe, "  %__tre_ovf = alloca i1, align 1")
-    inst_push(mut out, fe, "  store i1 false, ptr %__tre_ovf, align 1")
+    if branches_on_overflow(fe.target) {
+        inst_push(mut out, fe, "  %__tre_ovf = alloca i32, align 4")
+        inst_push(mut out, fe, "  store i32 0, ptr %__tre_ovf, align 4")
+    } else {
+        inst_push(mut out, fe, "  %__tre_ovf = alloca i1, align 1")
+        inst_push(mut out, fe, "  store i1 false, ptr %__tre_ovf, align 1")
+    }
     for u in tre.updates {
         if u.kind is TreParamKind.BorrowPtr { cell_ptr } {
             let pal_s = ir_id("", pal)
@@ -1395,13 +1424,28 @@ priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: Ptr
     let nid = ir_id("", n)
     let al_s = ir_id("", al)
     inst_ir3(mut out, fe, "  %tre_a0_~0 = load ~1, ptr %__tre_acc, align ~2", nid, ty, al_s)
-    inst_ir3(mut out, fe, "  %tre_p_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_a0_~0, ~1 ~2)", nid, ty, other)
-    inst_ir2(mut out, fe, "  %tre_a1_~0 = extractvalue { ~1, i1 } %tre_p_~0, 0", nid, ty)
-    inst_ir2(mut out, fe, "  %tre_b_~0 = extractvalue { ~1, i1 } %tre_p_~0, 1", nid, ty)
-    inst_ir1(mut out, fe, "  %tre_o0_~0 = load i1, ptr %__tre_ovf, align 1", nid)
-    inst_ir1(mut out, fe, "  %tre_o1_~0 = or i1 %tre_o0_~0, %tre_b_~0", nid)
-    inst_ir3(mut out, fe, "  store ~0 %tre_a1_~1, ptr %__tre_acc, align ~2", ty, nid, al_s)
-    inst_ir1(mut out, fe, "  store i1 %tre_o1_~0, ptr %__tre_ovf, align 1", nid)
+    if branches_on_overflow(fe.target) {
+        inst_ir3(mut out, fe, "  %tre_n_~0 = xor ~1 ~2, -1", nid, ty, other)
+        inst_ir2(mut out, fe, "  %tre_b_~0 = icmp ugt ~1 %tre_a0_~0, %tre_n_~0", nid, ty)
+    } else {
+        inst_ir3(mut out, fe, "  %tre_p_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_a0_~0, ~1 ~2)", nid, ty, other)
+        inst_ir2(mut out, fe, "  %tre_a1_~0 = extractvalue { ~1, i1 } %tre_p_~0, 0", nid, ty)
+        inst_ir2(mut out, fe, "  %tre_b_~0 = extractvalue { ~1, i1 } %tre_p_~0, 1", nid, ty)
+    }
+    if branches_on_overflow(fe.target) {
+        inst_ir2(mut out, fe, "  br i1 %tre_b_~0, label %tre_set_~0, label %tre_next_~0~1", nid, cold_branch_prof(ColdEdge.Then))
+        push_ir_label_id(mut out, "tre_set_", n)
+        inst_push(mut out, fe, "  store i32 1, ptr %__tre_ovf, align 4")
+        inst_ir1(mut out, fe, "  br label %tre_next_~0", nid)
+        push_ir_label_id(mut out, "tre_next_", n)
+        inst_ir3(mut out, fe, "  %tre_a1_~0 = add ~1 %tre_a0_~0, ~2", nid, ty, other)
+        inst_ir3(mut out, fe, "  store ~0 %tre_a1_~1, ptr %__tre_acc, align ~2", ty, nid, al_s)
+    } else {
+        inst_ir1(mut out, fe, "  %tre_o0_~0 = load i1, ptr %__tre_ovf, align 1", nid)
+        inst_ir1(mut out, fe, "  %tre_o1_~0 = or i1 %tre_o0_~0, %tre_b_~0", nid)
+        inst_ir3(mut out, fe, "  store ~0 %tre_a1_~1, ptr %__tre_acc, align ~2", ty, nid, al_s)
+        inst_ir1(mut out, fe, "  store i1 %tre_o1_~0, ptr %__tre_ovf, align 1", nid)
+    }
     let pal = ptr_bytes(ptr_w)
     let vals: Vec<str> = Vec.with_capacity(tre.updates.len())
     for u in tre.updates {
