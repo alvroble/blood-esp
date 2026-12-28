@@ -1,14 +1,21 @@
 /// Repairs LLVM IR that LLVM's Xtensa backend compiles wrongly.
 namespace blood.emit;
 
+/// Names what [[emit_ir_xtensa]] does to a unit, for its object's key: change it with the output.
+priv const EMIT_XTENSA_RECIPE: str = "x1"
+
+/// `ir` ready for LLVM's Xtensa backend: no vector booleans ([[emit_ir_xtensa_masks]]), and no stack
+/// variable that asks for more alignment than its frame gives ([[emit_ir_xtensa_stack]]).
+pub fn emit_ir_xtensa(ir: str) -> str { emit_ir_xtensa_stack(emit_ir_xtensa_masks(ir)) }
+
 /// The alignment Xtensa's windowed calling convention gives the stack pointer.
 priv const XTENSA_STACK_ALIGN: u64 = 16
 
-/// `ir` ready for LLVM's Xtensa backend: [[emit_ir_xtensa_allocas]] places the stack variables that
+/// `ir` with a stack that LLVM's Xtensa backend lays out right: [[emit_ir_xtensa_allocas]] places the stack variables that
 /// ask for more than the stack's alignment, and `"no-realign-stack"` covers the ones LLVM raises
 /// itself. Its optimizer marks a buffer that a 32-byte vector is stored to as `align 32`, the frame
 /// still gives it 16, and the backend then turns `buffer + 16` into `buffer | 16`.
-pub fn emit_ir_xtensa_stack(ir: str) -> str {
+priv fn emit_ir_xtensa_stack(ir: str) -> str {
     let fp = "\"frame-pointer\"=\"none\""
     std.text.replace(emit_ir_xtensa_allocas(ir), fp, "$fp \"no-realign-stack\"")
 }

@@ -1,0 +1,302 @@
+/// Replaces LLVM's vector booleans, which Espressif's Clang 19 crashes on, with plain integers.
+namespace blood.emit;
+
+/// `ir` with every `<N x i1>` that a comparison, a `trunc` or an `and` makes held as `<N x i8>`
+/// instead, each lane `0` or `-1`, and every use reading that. LLVM's Xtensa backend has no vector
+/// registers: Clang 19 crashes on such a mask, and later versions branch once per lane. Lanes of
+/// `i8` compare four at a time in a 32-bit word; other lanes compare one by one. The masks of
+/// `llvm.*.with.overflow` compile everywhere and stay.
+@overflow(trap)
+priv fn emit_ir_xtensa_masks(ir: str) -> str {
+    if std.text.find_sub_in(ir, 0, ir.len, " x i1>") is .None { return ir.clone() }
+    let out: std.text.Builder = std.text.Builder.new()
+    let masks: Set<str> = Set.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < ir.len {
+        let eol = emit_ir_line_end(ir, at)
+        let line = std.text.get_view(ir, at, eol) ?? ""
+        if line.starts_with("define ") { masks.clear() }
+        if line.starts_with("  %") && xtensa_mask_line(line, mut masks) is .Some(text) {
+            out.push_str_range(ir, copied, at - copied)
+            out.push_str(text)
+            copied = eol
+        }
+        at = eol + 1
+    }
+    if copied == 0 { return ir.clone() }
+    out.push_str_range(ir, copied, ir.len - copied)
+    std.text.Builder.finish(move out)
+}
+
+/// The instructions that replace one line of IR, each with a name of its own under `name`.
+priv struct XtensaSteps {
+    priv out: str
+    priv name: str
+    priv made: u64
+}
+
+/// Writes `rhs` under a fresh name, and returns that name.
+@overflow(trap)
+priv fn XtensaSteps.step(mut s: XtensaSteps, rhs: str) -> str {
+    let made = "${s.name}.m${s.made}"
+    s.made += 1
+    s.out.push("  $made = $rhs\n")
+    made
+}
+
+/// One 32-bit operation on each word of a `<words x i32>`.
+priv fn XtensaSteps.word(mut s: XtensaSteps, op: str, words: u64, a: str, b: str) -> str {
+    s.step("$op <$words x i32> $a, $b")
+}
+
+/// `v`, a `<4 * words x i8>`, as words.
+@overflow(trap)
+priv fn XtensaSteps.to_words(mut s: XtensaSteps, words: u64, v: str) -> str {
+    s.step("bitcast <${words * 4} x i8> $v to <$words x i32>")
+}
+
+/// The four bytes of a word at once: `0x01010101`, `0x7f7f7f7f`, `0x80808080` and `-1`.
+priv const XTENSA_ONES: str = "splat (i32 16843009)"
+priv const XTENSA_LOW7: str = "splat (i32 2139062143)"
+priv const XTENSA_HIGH: str = "splat (i32 -2139062144)"
+priv const XTENSA_ALL: str = "splat (i32 -1)"
+/// Moves bits 0, 8, 16 and 24 of a word to bits 28 to 31.
+priv const XTENSA_GATHER: str = "splat (i32 270549120)"
+
+/// A vector type and what follows it in a line of IR.
+priv struct XtensaVec {
+    priv lanes: u64
+    priv elem: str
+    priv rest: str
+}
+
+/// The `<lanes x elem>` that `s` starts with.
+@overflow(trap)
+priv fn xtensa_vec(s: str) -> Option<XtensaVec> {
+    if !s.starts_with("<") { return .None }
+    let Option.Some(x) = std.text.find_sub_in(s, 1, s.len, " x ") else { return .None }
+    let Option.Some(end) = std.text.find_sub_in(s, x, s.len, ">") else { return .None }
+    let lanes = std.text.parse_u64(xtensa_cut(s, 1, x)) ?? 0
+    if lanes == 0 { return .None }
+    .Some(XtensaVec { lanes, elem: xtensa_cut(s, x + 3, end), rest: xtensa_cut(s, end + 1, s.len) })
+}
+
+priv fn xtensa_cut(s: str, from: u64, to: u64) -> str {
+    (std.text.get_view(s, from, to) ?? "").to_owned()
+}
+
+/// `s` split at its first comma outside brackets: a vector constant holds commas of its own.
+@overflow(trap)
+priv fn xtensa_operands(s: str) -> Option<(str, str)> {
+    let depth: u64 = 0
+    for i in 0..s.len {
+        match s.byte(i) {
+            '<' | '(' | '[' | '{' => { depth += 1 }
+            '>' | ')' | ']' | '}' => { if depth == 0 { return .None }; depth -= 1 }
+            ',' if depth == 0 => { return .Some((xtensa_cut(s, 0, i), xtensa_cut(s, i + 2, s.len))) }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// What replaces `line` when it makes or reads one of `masks`; a mask it makes joins them.
+priv fn xtensa_mask_line(line: str, mut masks: Set<str>) -> Option<str> {
+    let Option.Some(eq) = std.text.find_sub_in(line, 0, line.len, " = ") else { return .None }
+    let end = std.text.find_sub_in(line, eq, line.len, ", !dbg ") ?? line.len
+    let name = xtensa_cut(line, 2, eq)
+    let Option.Some(v_at) = std.text.find_sub_in(line, eq, end, "<") else { return .None }
+    let op = xtensa_cut(line, eq + 3, v_at).trim()
+    let Option.Some(v) = xtensa_vec(xtensa_cut(line, v_at, end)) else { return .None }
+    let s = XtensaSteps { out: "", name: name.clone(), made: 0 }
+    let arg = v.rest.trim()
+    let made = if op.starts_with("icmp ") || op.starts_with("fcmp ") {
+        let Option.Some((a, b)) = xtensa_operands(arg) else { return .None }
+        masks.insert(name.clone())
+        if v.elem == "i8" && v.lanes % 4 == 0 { xtensa_cmp_bytes(mut s, op, v.lanes / 4, a, b) } else { xtensa_cmp_lanes(mut s, op, v, a, b) }
+    } else if op == "trunc" {
+        let Option.Some(to) = std.text.find_sub_in(arg, 0, arg.len, " to <${v.lanes} x i1>") else { return .None }
+        if v.elem != "i8" { return .None }
+        masks.insert(name.clone())
+        xtensa_low_bits(mut s, v.lanes, xtensa_cut(arg, 0, to))
+    } else if v.elem != "i1" {
+        return .None
+    } else if op == "and" {
+        let Option.Some((a, b)) = xtensa_operands(arg) else { return .None }
+        if !masks.contains(a) || !masks.contains(b) { return .None }
+        masks.insert(name.clone())
+        "and <${v.lanes} x i8> $a, $b"
+    } else if op == "select" {
+        let Option.Some((mask, arms)) = xtensa_operands(arg) else { return .None }
+        if !masks.contains(mask) { return .None }
+        let Option.Some((a, b)) = xtensa_operands(arms) else { return .None }
+        let Option.Some(t) = xtensa_vec(a) else { return .None }
+        let Option.Some(f) = xtensa_vec(b) else { return .None }
+        xtensa_select(mut s, mask, t, f.rest.trim())
+    } else if op == "call i1 @llvm.vector.reduce.or.v${v.lanes}i1(" {
+        let mask = std.text.trim_matches(arg, ")")
+        if !masks.contains(mask) { return .None }
+        let bits = v.lanes * 8
+        let all = s.step("bitcast <${v.lanes} x i8> $mask to i$bits")
+        "icmp ne i$bits $all, 0"
+    } else {
+        let Option.Some(to) = std.text.find_sub_in(arg, 0, arg.len, " to ") else { return .None }
+        let mask = xtensa_cut(arg, 0, to)
+        if !masks.contains(mask) { return .None }
+        let ty = xtensa_cut(arg, to + 4, arg.len)
+        if op == "bitcast" {
+            xtensa_mask_bits(mut s, v.lanes, mask, ty)
+        } else if op == "sext" || op == "zext" {
+            let kept = if op == "zext" { s.step("and <${v.lanes} x i8> $mask, splat (i8 1)") } else { mask }
+            let how = if ty == "<${v.lanes} x i8>" { "bitcast" } else { op }
+            "$how <${v.lanes} x i8> $kept to $ty"
+        } else {
+            return .None
+        }
+    }
+    .Some("${s.out}  $name = $made${xtensa_cut(line, end, line.len)}")
+}
+
+/// The mask of the lanes of `v`, a `<lanes x i8>`, whose lowest bit is set.
+priv fn xtensa_low_bits(mut s: XtensaSteps, lanes: u64, v: str) -> str {
+    if lanes % 4 != 0 {
+        let bits = s.step("and <$lanes x i8> $v, splat (i8 1)")
+        return "sub <$lanes x i8> zeroinitializer, $bits"
+    }
+    let words = lanes / 4
+    let whole = s.to_words(words, v)
+    let bits = s.word("and", words, whole, XTENSA_ONES)
+    xtensa_fill(mut s, words, bits)
+}
+
+/// The mask of the bytes of `bits` that hold `1`, where the rest hold `0`.
+@overflow(trap)
+priv fn xtensa_fill(mut s: XtensaSteps, words: u64, bits: str) -> str {
+    let full = s.word("mul", words, bits, "splat (i32 255)")
+    "bitcast <$words x i32> $full to <${words * 4} x i8>"
+}
+
+/// `icmp` on bytes, four at a time: the answer for each byte is its highest bit, and no carry
+/// leaves a byte. Every order comes from `a >= b` unsigned, by swapping the sides, negating the
+/// answer, or both; flipping the sign bits first makes it signed.
+priv fn xtensa_cmp_bytes(mut s: XtensaSteps, op: str, words: u64, a: str, b: str) -> str {
+    let swap = op == "icmp ule" || op == "icmp ugt" || op == "icmp sle" || op == "icmp sgt"
+    let negate = op == "icmp eq" || op == "icmp ult" || op == "icmp ugt" || op == "icmp slt" || op == "icmp sgt"
+    let x = s.to_words(words, if swap { b } else { a })
+    let y = s.to_words(words, if swap { a } else { b })
+    if op.starts_with("icmp s") {
+        x = s.word("xor", words, x, XTENSA_HIGH)
+        y = s.word("xor", words, y, XTENSA_HIGH)
+    }
+    let differ = s.word("xor", words, x, y)
+    let high = if op == "icmp eq" || op == "icmp ne" {
+        let low = s.word("and", words, differ, XTENSA_LOW7)
+        let carry = s.word("add", words, low, XTENSA_LOW7)
+        s.word("or", words, carry, differ)
+    } else {
+        let x_high = s.word("or", words, x, XTENSA_HIGH)
+        let y_low = s.word("and", words, y, XTENSA_LOW7)
+        let low_ge = s.word("sub", words, x_high, y_low)
+        let same = s.word("xor", words, differ, XTENSA_ALL)
+        let by_low = s.word("and", words, same, low_ge)
+        let not_y = s.word("xor", words, y, XTENSA_ALL)
+        let by_high = s.word("and", words, x, not_y)
+        s.word("or", words, by_high, by_low)
+    }
+    if negate { high = s.word("xor", words, high, XTENSA_ALL) }
+    let top = s.word("lshr", words, high, "splat (i32 7)")
+    let bits = s.word("and", words, top, XTENSA_ONES)
+    xtensa_fill(mut s, words, bits)
+}
+
+/// A comparison done one lane at a time.
+@overflow(trap)
+priv fn xtensa_cmp_lanes(mut s: XtensaSteps, op: str, v: XtensaVec, a: str, b: str) -> str {
+    let ty = "<${v.lanes} x ${v.elem}>"
+    let made = "poison"
+    for i in 0..v.lanes {
+        let x = s.step("extractelement $ty $a, i32 $i")
+        let y = s.step("extractelement $ty $b, i32 $i")
+        let hit = s.step("$op ${v.elem} $x, $y")
+        let lane = s.step("sext i1 $hit to i8")
+        let next = "insertelement <${v.lanes} x i8> $made, i8 $lane, i32 $i"
+        made = if i + 1 < v.lanes { s.step(next) } else { next }
+    }
+    made
+}
+
+/// `select` between `t`, whose `rest` is the value for the lanes in `mask`, and `f`.
+@overflow(trap)
+priv fn xtensa_select(mut s: XtensaSteps, mask: str, t: XtensaVec, f: str) -> str {
+    let (lanes, elem, a) = (t.lanes, t.elem.clone(), t.rest.trim())
+    if elem == "i8" && lanes % 4 == 0 {
+        let words = lanes / 4
+        let keep = s.to_words(words, mask)
+        let x = s.to_words(words, a)
+        let y = s.to_words(words, f)
+        let drop = s.word("xor", words, keep, XTENSA_ALL)
+        let left = s.word("and", words, x, keep)
+        let right = s.word("and", words, y, drop)
+        let both = s.word("or", words, left, right)
+        return "bitcast <$words x i32> $both to <$lanes x i8>"
+    }
+    let made = "poison"
+    for i in 0..lanes {
+        let lane = s.step("extractelement <$lanes x i8> $mask, i32 $i")
+        let hit = s.step("trunc i8 $lane to i1")
+        let x = s.step("extractelement <$lanes x $elem> $a, i32 $i")
+        let y = s.step("extractelement <$lanes x $elem> $f, i32 $i")
+        let kept = s.step("select i1 $hit, $elem $x, $elem $y")
+        let next = "insertelement <$lanes x $elem> $made, $elem $kept, i32 $i"
+        made = if i + 1 < lanes { s.step(next) } else { next }
+    }
+    made
+}
+
+/// The integer `ty` with bit `i` set for each lane `i` in `mask`.
+@overflow(trap)
+priv fn xtensa_mask_bits(mut s: XtensaSteps, lanes: u64, mask: str, ty: str) -> str {
+    let wide = if lanes > 32 { "i64" } else { "i32" }
+    let made = "0"
+    let group: u64 = if lanes % 4 == 0 { 4 } else { 1 }
+    let parts = lanes / group
+    let (from, elem) = if group == 4 {
+        let whole = s.to_words(parts, mask)
+        let ones = s.word("and", parts, whole, XTENSA_ONES)
+        let top = s.word("mul", parts, ones, XTENSA_GATHER)
+        (s.word("lshr", parts, top, "splat (i32 28)"), "i32")
+    } else {
+        (s.step("and <$lanes x i8> $mask, splat (i8 1)"), "i8")
+    }
+    for i in 0..parts {
+        let lane = s.step("extractelement <$parts x $elem> $from, i32 $i")
+        let bits = if elem == wide { lane } else { s.step("zext $elem $lane to $wide") }
+        let moved = s.step("shl $wide $bits, ${i * group}")
+        made = s.step("or $wide $made, $moved")
+    }
+    if ty == wide { "or $wide $made, 0" } else { "trunc $wide $made to $ty" }
+}
+
+test "vector masks on Xtensa are bytes, not booleans" {
+    let ir = "define void @f() {\n  %c = icmp uge <16 x i8> %a, <i8 1, i8 2>, !dbg !4\n  %z = zext <16 x i1> %c to <16 x i8>, !dbg !4\n  %b = bitcast <16 x i1> %c to i16\n  ret void\n}\n"
+    let got = emit_ir_xtensa_masks(ir)
+    assert !got.contains(" x i1>") && !got.contains("icmp")
+    assert got.contains("  %c.m1 = bitcast <16 x i8> <i8 1, i8 2> to <4 x i32>\n")
+    assert got.contains(" to <16 x i8>, !dbg !4\n  %z.m0 = and <16 x i8> %c, splat (i8 1)\n  %z = bitcast <16 x i8> %z.m0 to <16 x i8>, !dbg !4\n")
+    assert got.contains(" to i16\n  ret void\n}\n")
+}
+
+test "lanes wider than a byte compare one by one on Xtensa" {
+    let ir = "define void @f() {\n  %c = fcmp olt <2 x float> %a, %b\n  %v = select <2 x i1> %c, <2 x float> %a, <2 x float> zeroinitializer\n  %r = call i1 @llvm.vector.reduce.or.v2i1(<2 x i1> %c)\n}\n"
+    let got = emit_ir_xtensa_masks(ir)
+    assert !got.contains(" x i1>")
+    assert got.contains("  %c.m2 = fcmp olt float %c.m0, %c.m1\n")
+    assert got.contains("  %v.m3 = extractelement <2 x float> zeroinitializer, i32 0\n")
+    assert got.contains("  %r.m0 = bitcast <2 x i8> %c to i16\n  %r = icmp ne i16 %r.m0, 0\n")
+}
+
+test "an overflow mask, and IR with no mask, stay as they are on Xtensa" {
+    let ir = "define void @f() {\n  %o = extractvalue { <4 x i32>, <4 x i1> } %p, 1\n  %r = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %o)\n  %n = icmp eq i32 %a, 0\n}\n"
+    assert emit_ir_xtensa_masks(ir) == ir
+}

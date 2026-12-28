@@ -5,11 +5,15 @@ namespace blood.emit;
 /// Content-addressed object key folding the compiler identity and emitted unit bytes.
 /// On `-Os`/`-Oz` builds (both Clang and libLLVM), folds [[EMIT_SIZE_RECIPE]] into the key so
 /// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
-/// without moving `-O0`..`-O3` keys.
+/// without moving `-O0`..`-O3` keys. Xtensa builds fold in [[EMIT_XTENSA_RECIPE]] the same way.
 priv fn emit_obj_key(cc: CcIdentity, bytes_hex: str) -> compiler.DefHash {
-    if libllvm_level_is_size(emit_flags_opt_level(cc.flags.view_of())) {
-        let tagged = CcIdentity { version: "${cc.version} $EMIT_SIZE_RECIPE", ..cc.clone() }
-        compiler.derive_key("blood.unit.obj.v4", tagged, bytes_hex)
+    let size = libllvm_level_is_size(emit_flags_opt_level(cc.flags.view_of()))
+    let xtensa = compiler.target_profile(cc_identity_target(cc).parsed.target).arch is compiler.TargetArch.Xtensa
+    if size || xtensa {
+        let version = cc.version.clone()
+        if size { version.push(" $EMIT_SIZE_RECIPE") }
+        if xtensa { version.push(" $EMIT_XTENSA_RECIPE") }
+        compiler.derive_key("blood.unit.obj.v4", CcIdentity { version, ..cc.clone() }, bytes_hex)
     } else {
         compiler.derive_key("blood.unit.obj.v4", cc, bytes_hex)
     }

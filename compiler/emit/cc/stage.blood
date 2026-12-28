@@ -175,7 +175,7 @@ priv fn emit_stage_jobs(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, pid: i32
             try {
                 if libllvm_level_is_size(stage_level) || xtensa {
                     let sized = emit_ir_with_size_attr(u.ir, stage_level)
-                    let patched = if xtensa { emit_ir_xtensa_stack(sized) } else { sized }
+                    let patched = if xtensa { emit_ir_xtensa(sized) } else { sized }
                     emit_write_exclusive(path, patched)?
                 } else {
                     emit_write_exclusive(path, u.ir)?
