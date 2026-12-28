@@ -708,8 +708,9 @@ priv fn win_target_or_stderr_is_arm64(target: Option<Target>, stderr: str) -> bo
     low.contains("aarch64") || low.contains("\\arm64") || low.contains("/arm64") || low.contains("'arm64'")
 }
 
-/// The oldest Espressif Clang known to compile Blood for Xtensa. Clang 19 crashes on vectors of
-/// `i1`; no version between the two has been tried.
+/// The Espressif Clang to suggest when an older one fails on Xtensa. Clang 19 works for most
+/// programs, but fails on a function whose branches reach past 128 KiB; no version between the two
+/// has been tried.
 priv const ESP_XTENSA_CLANG_MAJOR: u64 = 22
 
 /// Actionable prerequisite install hint for a failed `clang` / `wasm-ld` invocation.
@@ -754,7 +755,7 @@ pub fn cc_prereq_hint(cc_prog: str, os: std.os.Os, failure: CcFailure) -> Option
                 return .None
             }
             if target is .Some(t) && t.arch() is compiler.TargetArch.Xtensa && clang_major is .Some(major) && major < ESP_XTENSA_CLANG_MAJOR {
-                return .Some("hint: found Clang $major (`$cc_prog`), but `${t.triple()}` needs Espressif's Clang $ESP_XTENSA_CLANG_MAJOR+. The one `idf_tools.py install esp-clang` installs for ESP-IDF 5.5 is 19 and crashes on Blood's vector code. Download a newer one from https://github.com/espressif/llvm-project/releases and set `BLOOD_CC` to its `bin/clang`.")
+                return .Some("hint: found Clang $major (`$cc_prog`), and it failed on `${t.triple()}`. Clang 19, which `idf_tools.py install esp-clang` installs for ESP-IDF 5.5, cannot compile very large functions for Xtensa. Try Espressif's Clang $ESP_XTENSA_CLANG_MAJOR+: download it from https://github.com/espressif/llvm-project/releases and set `BLOOD_CC` to its `bin/clang`.")
             }
             if os is .MacOs && stderr_is_missing_macos_clt(stderr) {
                 return .Some("hint: macOS Command Line Tools are not installed or active. Run `xcode-select --install` (or `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`), then retry.")

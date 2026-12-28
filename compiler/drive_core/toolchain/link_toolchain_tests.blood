@@ -2290,7 +2290,7 @@ test "drive_core: PathStyle.Windows rejects extensionless lld/clang and scans >=
     }
 }
 
-test "a failed Xtensa compile with an older Clang names the Clang it needs" {
+test "a failed Xtensa compile with an older Clang names the Clang to try" {
     let crash = "clang: error: clang frontend command failed with exit code 139"
     let h = cc_prereq_hint("clang", .Linux, CcFailure.Exit { stderr: crash.clone(), clang_major: Option.Some(19), target: Option.Some(ESP32S3) }) ?? ""
     assert h.contains("found Clang 19") && h.contains("Clang 22+") && h.contains("github.com/espressif/llvm-project/releases")
