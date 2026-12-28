@@ -158,8 +158,10 @@ pub fn elf_staticlib_prelink_argv(rsp: str, out: str, force_group_alloc: bool, p
 }
 
 /// Sends an ESP-IDF archive's own heap calls to the 16-byte-aligned wrappers in its runtime
-/// (`push_esp_alloc_wrappers`): ESP-IDF's `malloc` promises only 4, and Blood relies on 16.
-priv const ESP_ALLOC_WRAP_ARGS: [str; 3] = ["--wrap=malloc", "--wrap=calloc", "--wrap=realloc"];
+/// (`push_esp_alloc_wrappers`): ESP-IDF's `malloc` promises only 4, and Blood relies on 16. Its
+/// thread-locals go to the runtime too (`push_esp_task_locals`), which finds them much sooner than
+/// libgcc does.
+priv const ESP_WRAP_ARGS: [str; 4] = ["--wrap=malloc", "--wrap=calloc", "--wrap=realloc", "--wrap=__emutls_get_address"];
 
 /// The call that sets up the FreeRTOS tasks of an ESP-IDF archive (`push_esp_host_runtime`), kept
 /// global beside [[CDYLIB_HOST_HOOKS]].
@@ -342,7 +344,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
                 fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF linker" }
             }
             let argv = elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm)
-            if plan.target.is_esp_idf() { for w in ESP_ALLOC_WRAP_ARGS { argv.push(w.clone()) } }
+            if plan.target.is_esp_idf() { for w in ESP_WRAP_ARGS { argv.push(w.clone()) } }
             elf_run_tool("prelink ${plan.out_path}", ld_tool.path, argv)?
         }
         if localize {

@@ -23,7 +23,6 @@ add_custom_command(
     VERBATIM)
 add_custom_target(blood_paint DEPENDS "${blood_out}/libpaint.a" "${blood_out}/paint.h")
 add_dependencies(${COMPONENT_LIB} blood_paint)
-# Blood recovers from a trap with `longjmp`, which `esp_rom` replaces on Xtensa chips.
-add_prebuilt_library(paint "${blood_out}/libpaint.a" REQUIRES esp_rom)
+add_prebuilt_library(paint "${blood_out}/libpaint.a")
 target_link_libraries(${COMPONENT_LIB} PRIVATE paint)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${blood_out}")

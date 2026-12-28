@@ -603,7 +603,7 @@ test "runtime_decls_for_target emits hidden TLS for RtMode.Resident on Darwin an
     }
 }
 
-test "the ESP-IDF runtime is the native one over newlib, with an aligned heap and newlib's setjmp" {
+test "the ESP-IDF runtime is the native one over newlib, with an aligned heap" {
     for target in [LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.XtensaEsp32S3] {
         let triple = target_profile(target).triple()
         assert cdylib_firewall(RtMode.Library, target) && !cdylib_firewall(RtMode.Program, target)
@@ -620,10 +620,36 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap an
         for f in ["@_longjmp(", "@sigaction(", "@mmap(", "@llvm.wasm.", "@__blood_wasm_alloc("] { assert !ir.contains(f) }
         for f in ["@blood_last_trap_code()", "@blood_last_trap_msg()", "@__wrap_malloc(i32 %n)", "@__wrap_calloc(i32 %count, i32 %size)", "@__wrap_realloc(ptr %old, i32 %n)", "@__multi3("] { assert ir.contains(f) }
         assert ir.contains("call i32 @posix_memalign(ptr %slot, i32 16, i32 %n)")
-        assert target_setjmp_abi(target).setjmp_sym == "setjmp"
         let xtensa = target is LlvmTarget.XtensaEsp32S3
+        // newlib's `setjmp` spills every register window on Xtensa; the runtime's own does not.
+        assert target_setjmp_abi(target).setjmp_sym == (if xtensa { "__blood_setjmp" } else { "setjmp" })
+        assert ir.contains("module asm \"__blood_longjmp:\"") == xtensa && ir.contains("call void @__blood_longjmp(ptr %jp, i32 1)") == xtensa
         assert ir.contains("define private ") != xtensa
         assert ir.contains("\"frame-pointer\"=\"none\"") == xtensa
+    }
+}
+
+test "an ESP-IDF task reaches its thread-locals through one pointer of static TLS" {
+    for target in [LlvmTarget.XtensaEsp32S3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.Riscv32Esp32C3] {
+        let ir = unit_rt_ir(RtInput { target: target_profile(target).triple(), arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Library })?
+        let get = ""
+        let make = ""
+        let dtor = ""
+        for p in std.text.split(ir, "define ") {
+            if p.contains("ptr @__wrap___emutls_get_address(ptr %v)") { get = p.clone() }
+            if p.contains("ptr @__blood_task_local_make(ptr %v, ptr %slot)") { make = p.clone() }
+            if p.contains("void @__blood_task_locals_dtor(ptr %table)") { dtor = p.clone() }
+        }
+        assert ir.contains("module asm \"__blood_task_slot: .zero 4\"")
+        let xtensa = target is LlvmTarget.XtensaEsp32S3
+        assert (get.contains("rur.threadptr $0") && get.contains(", __blood_task_slot@TPOFF")) == xtensa
+        assert get.contains("\\0Aadd $0, $0, tp, %tprel_add(__blood_task_slot)\\0A") != xtensa
+        // The way every call takes asks ESP-IDF for nothing.
+        assert get.contains("ret ptr %p") && !get.contains("pthread")
+        assert make.contains("@pthread_key_create(ptr %key_p, ptr @__blood_task_locals_dtor)")
+        // A thread-local read in one of these would lead back to it.
+        for f in [get, make, dtor.clone()] { assert f != "" && !f.contains("threadlocal") }
+        assert dtor.contains("%own = icmp eq ptr %mine, %table") && dtor.contains("call void @free(ptr %table)")
     }
 }
 
