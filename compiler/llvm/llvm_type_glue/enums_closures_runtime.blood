@@ -840,8 +840,10 @@ priv fn cell_alloc_ok_insts() -> Vec<str> {
     ]
 }
 
-priv fn push_cell_alloc_ok(mut out: str) {
+priv fn push_cell_alloc_ok(mut out: str, target: LlvmTarget) {
     out.push("ok:\n")
+    // The call this runs in frees the cell if it traps ([[push_esp_call_blocks]]).
+    if target_is_esp_idf(target) { out.push("  %own32 = ptrtoint ptr %p to i32\n  %own = zext i32 %own32 to i64\n  call void @__blood_host_own(i64 %own)\n") }
     for inst in cell_alloc_ok_insts() {
         out.push("  ")
         out.push(inst)
@@ -952,7 +954,7 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
         ensure_rt_decl(mut out, "@_aligned_malloc", "declare noalias ptr @_aligned_malloc(i64, i64) nounwind")
         ensure_rt_decl(mut out, "@_aligned_free", "declare void @_aligned_free(ptr) nounwind")
         out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %al_gt = icmp ugt i64 %align, 16\n  %al = select i1 %al_gt, i64 %align, i64 16\n  %p = call ptr @_aligned_malloc(i64 %sz, i64 %al)\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
-        push_cell_alloc_ok(mut out)
+        push_cell_alloc_ok(mut out, target)
         out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @_aligned_free(ptr %p)\n  ret void\n}\n")
     } else {
         let plain_alloc: str = if pal == 4 {
@@ -961,7 +963,7 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
             "  %pm = call ptr @malloc(i64 %sz)\n"
         }
         out.push("define ${link}noalias nonnull ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0 {\nentry:\n  %site_z = icmp eq ptr %site, null\n  %eff_site = select i1 %site_z, ptr @.rt_site, ptr %site\n  %wslot = alloca ptr, align $pal\n  %tls_allocs = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_allocs)\n  %tls_deadline = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)\n  %count = load i64, ptr %tls_allocs, align 8\n  %limit = load i64, ptr %tls_deadline, align 8\n  %over = icmp uge i64 %count, %limit\n  br i1 %over, label %budget, label %alloc\nbudget:\n  call void @__blood_trap_heap_budget_exceeded(ptr %eff_site)\n  unreachable\nalloc:\n  %sz_z = icmp eq i64 %size, 0\n  %sz = select i1 %sz_z, i64 1, i64 %size\n  %wide = icmp ugt i64 %align, 16\n  br i1 %wide, label %aligned, label %plain\nplain:\n${plain_alloc}  br label %got\naligned:\n${cell_alloc_aligned(pal)}  br label %got\ngot:\n  %p = phi ptr [ %pm, %plain ], [ %pa, %aligned ]\n  %null = icmp eq ptr %p, null\n  br i1 %null, label %fail, label %ok\nfail:\n  call void @__blood_trap_arena_out_of_memory(ptr %eff_site)\n  unreachable\n")
-        push_cell_alloc_ok(mut out)
+        push_cell_alloc_ok(mut out, target)
         out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @free(ptr %p)\n  ret void\n}\n")
     }
     // Stackless deep-copy clone side stack: the root clone runs directly and every recursive

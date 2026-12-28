@@ -2083,6 +2083,7 @@ priv fn box_alloc_16_slow(site: u64) -> u64 {
         buf_heap_charge(site)
         let raw: u64 = block_fresh(16u64, 16u64)
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        host_own(raw)
         buf_heap_bytes_add(16u64)
         return raw
     }
@@ -2411,6 +2412,7 @@ pub fn box_alloc(bytes: u64, align: u64, site: u64) -> u64 {
         buf_heap_charge(site)
         let raw: u64 = block_fresh(eff_bytes, eff_align)
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        host_own(raw)
         buf_heap_bytes_add(eff_bytes)
         return raw
     }
@@ -2720,6 +2722,7 @@ pub fn buf_alloc_checked(want: u64, elem_size: u64, site: u64) -> u64 {
 priv fn buf_alloc_checked_finish(items_bytes: u64, total: u64, elem_size: u64, elem_align: u64, site: u64, flags: u64) -> u64 {
     let raw: u64 = buf_block_flags(total, elem_align, flags);
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    host_own(raw);
     buf_heap_bytes_add(total);
     if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
         rt_prof_record_alloc(raw, site, elem_size, total, flags);
@@ -2764,6 +2767,7 @@ pub fn buf_alloc_zeroed_buf_aligned(want: u64, elem_size: u64, elem_align: u64, 
             fresh
         };
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        host_own(raw);
         buf_heap_bytes_add(total);
         return raw
     }
@@ -2878,6 +2882,7 @@ priv fn buf_grow_span_k0(elem_size: u64) -> (u64, u64) {
 priv fn buf_grow_val_miss(k: u64, bsz: u64, elem_size: u64, site: u64) -> (u64, u64) {
     let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { rt_host_alloc_aligned(bsz, 16u64) };
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    host_own(raw);
     buf_heap_bytes_add(bsz);
     let (sp, gd): (u64, u64) = if k == 0u64 { buf_grow_span_k0(elem_size) } else { buf_grow_span_4_8(bsz, elem_size) };
     rt_store_u64(raw, gd, 0u64);
@@ -3125,6 +3130,7 @@ priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site
         if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { prof_mark_incomplete() }
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site)
     }
+    host_own(fresh);
     buf_heap_bytes_add(span);
     if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
         rt_prof_record_alloc(fresh, site, elem_size, span, flags);
@@ -3167,6 +3173,7 @@ priv fn buf_regrow_span(usable: u64, elem_size: u64) -> (u64, u64) {
 priv fn buf_regrow_empty_miss(k: u64, bsz: u64, elem_size: u64, wanted_len: u64, site: u64) -> (u64, u64, u64) {
     let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { rt_host_alloc_aligned(bsz, 16u64) };
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    host_own(raw);
     buf_heap_bytes_add(bsz);
     let (alloc_cap, guard_off): (u64, u64) = buf_regrow_span(bsz - BUF_GUARD_BYTES, elem_size);
     rt_store_u64(raw, guard_off, 0u64);

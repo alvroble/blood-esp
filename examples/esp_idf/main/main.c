@@ -65,6 +65,8 @@ static bool text_heap_and_errors(void)
     ok &= check("in bounds", blood_at(three, 3, 2) == 9);
     ok &= refused("out of bounds", blood_at(three, 3, 3));
     ok &= refused("overflow", (uint32_t)blood_parse(BYTES("99999999999")));
+    ok &= check("a list", blood_pick(100, 99) == 297);
+    ok &= refused("past the end of a list", blood_pick(100, 100));
     ok &= refused("out of memory", blood_reserve(1u << 30));
     return ok;
 }
@@ -146,7 +148,7 @@ void app_main(void)
     size_t before = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
     for (int i = 0; i < 100; i++) {
         ok &= greets("Ana", "Hola, Ana: 3 bytes") && blood_prime_sum(1000) == 76127;
-        ok &= blood_reserve(1u << 30) == 0;
+        ok &= blood_reserve(1u << 30) == 0 && blood_pick(100, 100) == 0;
     }
     for (int i = 0; i < 5; i++) {
         ok &= two_tasks();

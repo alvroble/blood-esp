@@ -28,6 +28,211 @@ pub fn push_esp_alloc_wrappers(mut out: str, link: str) {
     ])
 }
 
+/// Bytes and alignment of the record a guarded `@export` call keeps of its heap blocks
+/// ([[push_esp_call_blocks]]).
+pub const ESP_CALL_BLOCKS_BYTES: u64 = 48
+pub const ESP_CALL_BLOCKS_ALIGN: u64 = 8
+
+/// The declarations an `@export` wrapper needs to keep that record.
+pub fn push_esp_call_blocks_decls(mut sites: Vec<EmitRow>, mode: RtMode, target: LlvmTarget) {
+    let link = rt_visibility(mode)
+    sites.push(external_global_row("@__blood_call_blocks", "@__blood_call_blocks = external ${link}${rt_tls_model(mode, target)} global ptr, align 4"))
+    sites.push(decl_row("@__blood_call_blocks_free", "declare ${link}void @__blood_call_blocks_free(ptr) cold noinline nounwind"))
+    sites.push(decl_row("@heap_caps_free", "declare void @heap_caps_free(ptr) nounwind"))
+}
+
+/// Opens the record `%blocks`, before the wrapper arms its jump buffer.
+pub fn esp_call_blocks_open_ir() -> Vec<str> {
+    [
+        "%blocks = alloca [${ESP_CALL_BLOCKS_BYTES / 8} x i64], align $ESP_CALL_BLOCKS_ALIGN",
+        "%blocks_head = call ptr @llvm.threadlocal.address.p0(ptr @__blood_call_blocks)",
+        "%blocks_out = load ptr, ptr %blocks_head, align 4", "store ptr %blocks_out, ptr %blocks, align 4",
+        "%blocks_tab = getelementptr inbounds i8, ptr %blocks, i32 4", "store ptr null, ptr %blocks_tab, align 4",
+        "%blocks_mask = getelementptr inbounds i8, ptr %blocks, i32 8", "store i64 0, ptr %blocks_mask, align 8",
+        "store ptr %blocks, ptr %blocks_head, align 4",
+    ]
+}
+
+/// The blocks that close the record of a call that returned, from `blocks_close` on to `next`. What
+/// it still lists belongs to somebody else by now, so only a table that outgrew the record is freed.
+pub fn esp_call_blocks_close_ir(next: str) -> Vec<(str, Vec<str>)> {
+    [
+        ("blocks_close", [
+            "store ptr %blocks_out, ptr %blocks_head, align 4", "%blocks_last = load i32, ptr %blocks_mask, align 8",
+            "%blocks_grew = icmp ugt i32 %blocks_last, 7", "br i1 %blocks_grew, label %blocks_drop, label %$next",
+        ]),
+        ("blocks_drop", ["%blocks_big = load ptr, ptr %blocks_tab, align 4", "call void @heap_caps_free(ptr %blocks_big)", "br label %$next"]),
+    ]
+}
+
+/// Which heap blocks a guarded `@export` call holds, so that a trap gives them back: it leaves the
+/// call without running a single drop, and an ESP32 has little memory to lose.
+///
+/// The wrapper keeps the record in its frame and links it at `@__blood_call_blocks`:
+///
+/// | bytes | what |
+/// | --- | --- |
+/// | 0 | the record of the call this one runs inside, or null |
+/// | 4 | the table: null when no block came yet, 1 when the call no longer keeps one |
+/// | 8 | the table's length less one |
+/// | 12 | how many blocks it lists |
+/// | 16 | a first table of 8 addresses |
+///
+/// The table is an open-addressed hash set of addresses. `std.rt` adds each block a value takes
+/// (`@__blood_host_own`), `free` removes it (the archive link sends its calls to `@__wrap_free`),
+/// and after a trap the wrapper frees the rest (`@__blood_call_blocks_free`).
+///
+/// A block may only be listed while nothing outside the call can reach it. A value moves out of its
+/// call's reach through a shared cell or another task, and then `@__blood_host_publish` stops every
+/// open call from keeping a record: what they hold is lost if they trap. A block that is not
+/// listed is lost too, and never freed twice.
+///
+/// Blocks go back through `heap_caps_free`, which is what ESP-IDF's `free` calls.
+pub fn push_esp_call_blocks(mut out: str, link: str, mode: RtMode, target: LlvmTarget) {
+    let head = "%head_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_call_blocks)"
+    let tab_p = "%tab_p = getelementptr inbounds i8, ptr %r, i32 4"
+    let mask_p = "%mask_p = getelementptr inbounds i8, ptr %r, i32 8"
+    let count_p = "%count_p = getelementptr inbounds i8, ptr %r, i32 12"
+    out.push("@__blood_call_blocks = ${link}${rt_tls_model(mode, target)} global ptr null, align 4\n")
+    out.push("declare void @heap_caps_free(ptr) nounwind\n")
+    // Blocks are 16 bytes apart, so the low four bits say nothing.
+    push_ir_fn(mut out, "define internal i32 @__blood_call_blocks_home(ptr %p, i32 %mask) alwaysinline #0", [
+        ("entry", ["%a = ptrtoint ptr %p to i32", "%b = lshr i32 %a, 4", "%c = mul i32 %b, -1640531535", "%d = lshr i32 %c, 16", "%i = and i32 %d, %mask", "ret i32 %i"]),
+    ])
+    push_ir_fn(mut out, "define internal void @__blood_call_blocks_put(ptr %tab, i32 %mask, ptr %p) #0", [
+        ("entry", ["%home = call i32 @__blood_call_blocks_home(ptr %p, i32 %mask)", "br label %probe"]),
+        ("probe", [
+            "%i = phi i32 [ %home, %entry ], [ %after, %taken ]", "%at = getelementptr inbounds ptr, ptr %tab, i32 %i",
+            "%v = load ptr, ptr %at, align 4", "%room = icmp eq ptr %v, null", "br i1 %room, label %put, label %taken",
+        ]),
+        ("taken", ["%i1 = add i32 %i, 1", "%after = and i32 %i1, %mask", "br label %probe"]),
+        ("put", ["store ptr %p, ptr %at, align 4", "ret void"]),
+    ])
+    // Stops `%r` from keeping a record: whatever it lists stays where it is.
+    push_ir_fn(mut out, "define internal void @__blood_call_blocks_mute(ptr %r) cold noinline #0", [
+        ("entry", [
+            tab_p.clone(), mask_p.clone(), "%tab = load ptr, ptr %tab_p, align 4", "%mask = load i32, ptr %mask_p, align 8",
+            "store ptr inttoptr (i32 1 to ptr), ptr %tab_p, align 4", "store i64 0, ptr %mask_p, align 8",
+            "%grew = icmp ugt i32 %mask, 7", "br i1 %grew, label %drop, label %done",
+        ]),
+        ("drop", ["call void @heap_caps_free(ptr %tab)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define internal i1 @__blood_call_blocks_grow(ptr %r) cold noinline #0", [
+        ("entry", [
+            tab_p.clone(), mask_p.clone(), "%old = load ptr, ptr %tab_p, align 4", "%mask = load i32, ptr %mask_p, align 8",
+            "%len = add i32 %mask, 1", "%twice = shl i32 %len, 1", "%new_mask = add i32 %twice, -1",
+            "%new = call ptr @__wrap_calloc(i32 %twice, i32 4)", "%none = icmp eq ptr %new, null", "br i1 %none, label %give_up, label %next",
+        ]),
+        // Without memory for a bigger table the call goes on as if it shared its blocks.
+        ("give_up", ["call void @__blood_call_blocks_mute(ptr %r)", "ret i1 false"]),
+        ("next", [
+            "%i = phi i32 [ 0, %entry ], [ %i1, %skip ]", "%at = getelementptr inbounds ptr, ptr %old, i32 %i",
+            "%v = load ptr, ptr %at, align 4", "%empty = icmp eq ptr %v, null", "br i1 %empty, label %skip, label %move",
+        ]),
+        ("move", ["call void @__blood_call_blocks_put(ptr %new, i32 %new_mask, ptr %v)", "br label %skip"]),
+        ("skip", ["%i1 = add i32 %i, 1", "%more = icmp ult i32 %i1, %len", "br i1 %more, label %next, label %swap"]),
+        ("swap", ["store ptr %new, ptr %tab_p, align 4", "store i32 %new_mask, ptr %mask_p, align 8", "%grew = icmp ugt i32 %mask, 7", "br i1 %grew, label %drop, label %done"]),
+        ("drop", ["call void @heap_caps_free(ptr %old)", "br label %done"]),
+        ("done", ["ret i1 true"]),
+    ])
+    // C may call a callback of an outer call from inside this one, with no boundary of its own
+    // (`@__blood_export_jmp` is null there). What it allocates is that outer call's.
+    push_ir_fn(mut out, "define ${link}void @__blood_host_own(i64 %addr) #0", [
+        ("entry", [head.clone(), "%r = load ptr, ptr %head_p, align 4", "%outside = icmp eq ptr %r, null", "br i1 %outside, label %done, label %open"]),
+        ("open", [
+            tab_p.clone(), "%tab_was = load ptr, ptr %tab_p, align 4", "%muted = icmp eq ptr %tab_was, inttoptr (i32 1 to ptr)",
+            "br i1 %muted, label %done, label %whose",
+        ]),
+        ("whose", ["%outer = load ptr, ptr %r, align 4", "%only = icmp eq ptr %outer, null", "br i1 %only, label %ours, label %nested"]),
+        ("nested", [
+            "%jp_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)", "%jp = load ptr, ptr %jp_p, align 4",
+            "%callback = icmp eq ptr %jp, null", "br i1 %callback, label %done, label %ours",
+        ]),
+        ("ours", [
+            mask_p.clone(), count_p.clone(), "%addr32 = trunc i64 %addr to i32", "%p = inttoptr i32 %addr32 to ptr",
+            "%first = icmp eq ptr %tab_was, null", "br i1 %first, label %start, label %measure",
+        ]),
+        ("start", [
+            "%inline = getelementptr inbounds i8, ptr %r, i32 16", "call void @llvm.memset.p0.i32(ptr align 8 %inline, i8 0, i32 32, i1 false)",
+            "store ptr %inline, ptr %tab_p, align 4", "store i32 7, ptr %mask_p, align 8", "br label %add",
+        ]),
+        // At most three quarters full, so a search always meets an empty place.
+        ("measure", [
+            "%had = load i32, ptr %count_p, align 4", "%last = load i32, ptr %mask_p, align 8", "%had4 = shl i32 %had, 2",
+            "%need = add i32 %had4, 1", "%three = mul i32 %last, 3", "%full = icmp ugt i32 %need, %three", "br i1 %full, label %grow, label %add",
+        ]),
+        ("grow", ["%grown = call i1 @__blood_call_blocks_grow(ptr %r)", "br i1 %grown, label %add, label %done"]),
+        ("add", [
+            "%tab = load ptr, ptr %tab_p, align 4", "%mask = load i32, ptr %mask_p, align 8",
+            "call void @__blood_call_blocks_put(ptr %tab, i32 %mask, ptr %p)",
+            "%count = load i32, ptr %count_p, align 4", "%count1 = add i32 %count, 1", "store i32 %count1, ptr %count_p, align 4", "br label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__blood_host_publish() #0", [
+        ("entry", [head.clone(), "%first = load ptr, ptr %head_p, align 4", "br label %next"]),
+        ("next", ["%r = phi ptr [ %first, %entry ], [ %outer, %skip ]", "%end = icmp eq ptr %r, null", "br i1 %end, label %done, label %look"]),
+        ("look", [tab_p.clone(), "%tab = load ptr, ptr %tab_p, align 4", "%muted = icmp eq ptr %tab, inttoptr (i32 1 to ptr)", "br i1 %muted, label %skip, label %mute"]),
+        ("mute", ["call void @__blood_call_blocks_mute(ptr %r)", "br label %skip"]),
+        ("skip", ["%outer = load ptr, ptr %r, align 4", "br label %next"]),
+        ("done", ["ret void"]),
+    ])
+    // The block may be an enclosing call's: a callback drops what the call that lent it to C made.
+    push_ir_fn(mut out, "define ${link}void @__wrap_free(ptr %p) #0", [
+        ("entry", ["%nothing = icmp eq ptr %p, null", "br i1 %nothing, label %done, label %begin"]),
+        ("begin", [head, "%first = load ptr, ptr %head_p, align 4", "br label %next"]),
+        ("next", ["%r = phi ptr [ %first, %begin ], [ %outer, %skip ]", "%end = icmp eq ptr %r, null", "br i1 %end, label %give, label %look"]),
+        ("look", [count_p.clone(), "%count = load i32, ptr %count_p, align 4", "%empty = icmp eq i32 %count, 0", "br i1 %empty, label %skip, label %search"]),
+        ("skip", ["%outer = load ptr, ptr %r, align 4", "br label %next"]),
+        ("search", [
+            tab_p.clone(), mask_p.clone(), "%tab = load ptr, ptr %tab_p, align 4", "%mask = load i32, ptr %mask_p, align 8",
+            "%home = call i32 @__blood_call_blocks_home(ptr %p, i32 %mask)", "br label %probe",
+        ]),
+        ("probe", [
+            "%i = phi i32 [ %home, %search ], [ %after, %other ]", "%at = getelementptr inbounds ptr, ptr %tab, i32 %i",
+            "%v = load ptr, ptr %at, align 4", "%hit = icmp eq ptr %v, %p", "br i1 %hit, label %remove, label %miss",
+        ]),
+        ("miss", ["%gap = icmp eq ptr %v, null", "br i1 %gap, label %skip, label %other"]),
+        ("other", ["%i1 = add i32 %i, 1", "%after = and i32 %i1, %mask", "br label %probe"]),
+        ("remove", ["%left = add i32 %count, -1", "store i32 %left, ptr %count_p, align 4", "br label %shift"]),
+        // Closes the gap: an address whose search passes over it moves into it.
+        ("shift", [
+            "%hole = phi i32 [ %i, %remove ], [ %hole, %stay ], [ %j, %fill ]", "%j0 = phi i32 [ %i, %remove ], [ %j, %stay ], [ %j, %fill ]",
+            "%j1 = add i32 %j0, 1", "%j = and i32 %j1, %mask", "%from = getelementptr inbounds ptr, ptr %tab, i32 %j",
+            "%w = load ptr, ptr %from, align 4", "%hole_p = getelementptr inbounds ptr, ptr %tab, i32 %hole",
+            "%over = icmp eq ptr %w, null", "br i1 %over, label %clear, label %weigh",
+        ]),
+        ("weigh", [
+            "%w_home = call i32 @__blood_call_blocks_home(ptr %w, i32 %mask)", "%far0 = sub i32 %j, %w_home", "%far = and i32 %far0, %mask",
+            "%gap0 = sub i32 %j, %hole", "%back = and i32 %gap0, %mask", "%passes = icmp uge i32 %far, %back", "br i1 %passes, label %fill, label %stay",
+        ]),
+        ("stay", ["br label %shift"]),
+        ("fill", ["store ptr %w, ptr %hole_p, align 4", "br label %shift"]),
+        ("clear", ["store ptr null, ptr %hole_p, align 4", "br label %give"]),
+        ("give", ["call void @heap_caps_free(ptr %p)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    // A callback the trap also left may have run calls of its own: their records come first.
+    push_ir_fn(mut out, "define ${link}void @__blood_call_blocks_free(ptr %own) cold noinline #0", [
+        ("entry", ["%head_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_call_blocks)", "br label %next"]),
+        ("next", ["%r = load ptr, ptr %head_p, align 4", "%end = icmp eq ptr %r, null", "br i1 %end, label %done, label %open"]),
+        ("open", [
+            tab_p, mask_p, count_p, "%tab = load ptr, ptr %tab_p, align 4", "%mask = load i32, ptr %mask_p, align 8",
+            "%count = load i32, ptr %count_p, align 4", "%empty = icmp eq i32 %count, 0", "br i1 %empty, label %table, label %block",
+        ]),
+        ("block", [
+            "%i = phi i32 [ 0, %open ], [ %i1, %block ]", "%at = getelementptr inbounds ptr, ptr %tab, i32 %i",
+            "%p = load ptr, ptr %at, align 4", "call void @heap_caps_free(ptr %p)", "%i1 = add i32 %i, 1",
+            "%more = icmp ule i32 %i1, %mask", "br i1 %more, label %block, label %table",
+        ]),
+        ("table", ["%grew = icmp ugt i32 %mask, 7", "br i1 %grew, label %drop, label %close"]),
+        ("drop", ["call void @heap_caps_free(ptr %tab)", "br label %close"]),
+        ("close", ["%outer = load ptr, ptr %r, align 4", "store ptr %outer, ptr %head_p, align 4", "%last = icmp eq ptr %r, %own", "br i1 %last, label %done, label %next"]),
+        ("done", ["ret void"]),
+    ])
+}
+
 /// The first length of a task's table of thread-locals, which holds the runtime's own with room to
 /// spare. It grows by as much when a program has more.
 priv const ESP_TASK_TABLE_VARS: u32 = 31
@@ -89,7 +294,8 @@ pub fn push_xtensa_setjmp(mut out: str) {
 /// (never over the 16 bytes `@__wrap_malloc` gives), its index or 0 before any task used it, and its
 /// first bytes, or null for zeros.
 ///
-/// Without memory for them there is no state to trap with, so it aborts, as libgcc's does.
+/// Without memory for them there is no state to trap with, so it aborts, as libgcc's does. It frees
+/// through `heap_caps_free`: `@__wrap_free` reads a thread-local, and so would lead back here.
 pub fn push_esp_task_locals(mut out: str, link: str, target: LlvmTarget) {
     for line in [
         "module asm \".section .tbss.__blood_task_slot,\\22awT\\22,@nobits\"",
@@ -164,7 +370,7 @@ pub fn push_esp_task_locals(mut out: str, link: str, target: LlvmTarget) {
             "br i1 %unbound, label %oom, label %release",
         ]),
         // Only now: until the exit hook holds the new table, a task deleted here gives back the old one.
-        ("release", ["call void @free(ptr %old)", "br label %room"]),
+        ("release", ["call void @heap_caps_free(ptr %old)", "br label %room"]),
         ("room", [
             "%tab = phi ptr [ %old, %measure ], [ %new, %release ]", "%at = getelementptr inbounds ptr, ptr %tab, i32 %i",
             "%p = load ptr, ptr %at, align 4", "%made = icmp ne ptr %p, null", "br i1 %made, label %have, label %alloc",
@@ -192,10 +398,10 @@ pub fn push_esp_task_locals(mut out: str, link: str, target: LlvmTarget) {
         ("start", ["%last = load i32, ptr %table, align 4", "br label %next"]),
         ("next", [
             "%i = phi i32 [ %last, %start ], [ %less, %next ]", "%at = getelementptr inbounds ptr, ptr %table, i32 %i",
-            "%p = load ptr, ptr %at, align 4", "call void @free(ptr %p)", "%less = add i32 %i, -1",
+            "%p = load ptr, ptr %at, align 4", "call void @heap_caps_free(ptr %p)", "%less = add i32 %i, -1",
             "%end = icmp eq i32 %less, 0", "br i1 %end, label %done, label %next",
         ]),
-        ("done", ["call void @free(ptr %table)", "ret void"]),
+        ("done", ["call void @heap_caps_free(ptr %table)", "ret void"]),
     ])
 }
 
@@ -212,7 +418,8 @@ pub fn write_esp_arena_attach_bind(mut out: str) {
 /// ESP-IDF's `@__blood_arena_thread_dtor`: frees the block `%v` of a task that ended, with the
 /// overflow segments and spares its tail lists, as `std.rt.arena_release` does for a live one. It
 /// reads no thread-local: they are another task's ([[write_esp_arena_attach_bind]]), and reading one
-/// would make ESP-IDF's idle task allocate its own copy of them all, on a small stack.
+/// would make ESP-IDF's idle task allocate its own copy of them all, on a small stack. That rules out
+/// `free` too, which reads one ([[push_esp_call_blocks]]).
 pub fn write_esp_arena_dtor(mut out: str, link: str) {
     push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0", [
         ("entry", [
@@ -234,11 +441,11 @@ pub fn write_esp_arena_dtor(mut out: str, link: str) {
         ("segment", [
             "%cur32 = trunc i64 %cur to i32", "%seg = inttoptr i32 %cur32 to ptr",
             "%prev_p = getelementptr inbounds i8, ptr %seg, i32 ${std.rt.SLAB_OFF_PREV}", "%prev = load i64, ptr %prev_p, align 8",
-            "call void @free(ptr %seg)", "br label %next",
+            "call void @heap_caps_free(ptr %seg)", "br label %next",
         ]),
         ("swap_or_end", ["%more = icmp ne i64 %left, 0", "br i1 %more, label %swap, label %block"]),
         ("swap", ["br label %next"]),
-        ("block", ["call void @free(ptr %v)", "ret void"]),
+        ("block", ["call void @heap_caps_free(ptr %v)", "ret void"]),
     ])
 }
 

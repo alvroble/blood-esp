@@ -253,6 +253,14 @@ priv fn emit_rt_job_parts(mut out: str, mut fe: FnEmitter, dst: u32, src: u32) {
     emit_ir1(mut out, fe, "  %rtjt0_~n = insertvalue { i64, i64, i64 } poison, i64 %rtjci_~n, 0\n  %rtjt1_~n = insertvalue { i64, i64, i64 } %rtjt0_~n, i64 %rtjei_~n, 1\n  %rtjt2_~n = insertvalue { i64, i64, i64 } %rtjt1_~n, i64 %rtjs_~n, 2\n  store { i64, i64, i64 } %rtjt2_~n, ptr %areg_~0, align 8\n", n, ir_id("", dst.to_u64()))
 }
 
+/// On ESP-IDF, stops the calls this task is in from freeing on a trap the heap blocks they hold: one
+/// is about to be within reach of somebody who outlives them ([[push_esp_call_blocks]]).
+priv fn publish_call_blocks(mut out: str, mut fe: FnEmitter, target: LlvmTarget) {
+    if !target_is_esp_idf(target) { return }
+    push_c_decls(mut fe.traps.sites, ["__blood_host_publish"])
+    inst_push(mut out, fe, "  call void @__blood_host_publish()\n")
+}
+
 /// On `PtrWidth.B32`, branch to a cold `@llvm.trap()` + `unreachable` when `len > i32::MAX`
 /// (`2147483647`) before `trunc i64 ... to i32`, leaving `<ok_pfx><n>:` as the fallthrough label.
 /// Callers must ensure `DECL_TRAP` is collected for the unit.
@@ -348,7 +356,11 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             invalidate_union_caps(mut out, fe, place)
             emit_rt_slice_from_parts(mut out, mut fe, m, mut memo.abi, dst, elem_ty, data, len)
         }
-        BirOp.RtJobParts { dst, src } => emit_rt_job_parts(mut out, mut fe, dst, src)
+        BirOp.RtJobParts { dst, src } => {
+            // The job goes to a task, with all it captured.
+            publish_call_blocks(mut out, mut fe, c.target)
+            emit_rt_job_parts(mut out, mut fe, dst, src)
+        }
         BirOp.RtBufFromParts { dst, elem_ty, data, len, cap, .. } =>
             emit_rt_buf_from_parts(mut out, mut fe, m, mut memo.abi, dst, elem_ty, data, len, cap)
         BirOp.AtomicLoad { dst, target, width, order } => {
@@ -441,6 +453,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             }
         }
         BirOp.CellStore { addr, val } => {
+            if owns_buf_or_unknown(m, body_reg_ty(c, val), mut memo.abi) { publish_call_blocks(mut out, mut fe, c.target) }
             let n = fresh_tmp(mut fe)
             emit_ir1(mut out, fe, "  %csp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr))
             init_value(mut out, mut fe, c, m, mut memo, val, ir_id("%csp_", n), CopyMode.Move)?
