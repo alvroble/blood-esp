@@ -711,6 +711,7 @@ pub struct FnFlow {
     pub latch: buf<str>,
     pub lifetimes: Vec<LifetimeMark> = [],
     pub nowrap_adds: buf<u64> = std.buf.new(),
+    pub words: WordPlan = no_word_plan(),
     pub nofull_pushes: buf<u64> = std.buf.new(),
     pub wide_muls: Vec<WideMulSite> = [],
     pub loop_idioms: Vec<LoopIdiom> = [],

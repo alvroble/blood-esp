@@ -1,0 +1,522 @@
+/// Bounds checks tested once per loop instead of once per iteration.
+///
+/// For an index that only grows with the counters of a loop nest (`i * side + k`), the largest index
+/// the loop can reach is an expression over values the loop does not change. The loop header asks
+/// whether that index is past the end; LICM moves the question before the loop, and a failing check
+/// inside traps only if the answer was yes. LLVM then unswitches the loop into a copy without checks
+/// and one with all of them, so every trap still happens at its own access, after the same effects.
+namespace compiler;
+
+/// Blocks past which a function's loops are not searched, hoisted checks one loop may gather, and
+/// how deep an index is traced back to values its loop does not change.
+priv const GUARD_BLOCK_CAP: u64 = 512
+priv const GUARD_SITE_CAP: u64 = 12
+priv const GUARD_DEPTH: u64 = 12
+
+/// Work past which LLVM will not copy a loop to unswitch it: a guard there would only add a branch
+/// to each check, so it goes on a smaller loop inside, or nowhere.
+priv const GUARD_LOOP_COST: u64 = 40
+
+/// A table index provably this small counts as the constant it is at most, whatever computed it.
+priv const GUARD_SMALL_INDEX: u64 = 65535
+
+/// The most one check's slack may be, far below what would overflow a length.
+priv const GUARD_SLACK_MAX: u64 = 4194304
+
+/// How many blocks with one way in are walked back through for a compare or a store.
+priv const GUARD_BACK_BLOCKS: u64 = 4
+
+/// The largest constant subtracted from an index that is still told apart from a wrapped one.
+priv const GUARD_SUB_MAX: u64 = 1048576
+
+/// One value an index bound is computed from, all in `u64`. Operands are positions in the same list.
+@derive(Copy)
+pub enum GuardNode {
+    Const { value: u64 }
+    /// The scalar in a slot its loop never writes.
+    Slot { slot: u32 }
+    /// The length of the slice in a slot its loop never writes.
+    Len { slot: u32 }
+    Add { lhs: u64, rhs: u64 }
+    Mul { lhs: u64, rhs: u64 }
+    /// The larger of two nodes, each with a wrapping offset added first.
+    Max { lhs: u64, lhs_offset: u64, rhs: u64, rhs_offset: u64 }
+}
+
+/// Every index one access reaches is at most `limit - slack`, in a container whose length is in slot
+/// `len`: the access is in range when `limit < len + slack`.
+@derive(Copy)
+pub struct GuardSite { pub limit: u64, pub slack: u64, pub len: u32 }
+
+/// The checks one loop header answers for.
+pub struct LoopGuard { pub header: u64, pub nodes: Vec<GuardNode>, pub sites: Vec<GuardSite> }
+
+/// `value <= node + offset`, in wrapping arithmetic, and `value <= top` as a plain number.
+@derive(Copy)
+priv struct IndexBound { priv node: u64, priv offset: u64, priv top: u64 }
+
+/// A natural loop: its header block, the blocks in it and how many there are.
+priv struct GuardLoop { priv header: u64, priv body: buf<bool>, priv size: u64 }
+
+/// Function-wide facts [[index_bound]] reads. `stores` lists the whole stores of each slot.
+priv struct GuardFacts {
+    priv preds: Vec<Vec<u64>>
+    priv stores: Vec<Vec<u64>>
+    /// Slots with an entry cell of their own.
+    priv usable: buf<bool>
+}
+
+/// The natural loops of `f` cheap enough to copy, widest first. A cycle control can enter past its header is not one.
+priv fn guard_loops(f: BirFunction, ops: Vec<BirOp>, t: WordTables, preds: Vec<Vec<u64>>) -> Vec<GuardLoop> {
+    let nb = f.blocks.len()
+    let loops: Vec<GuardLoop> = []
+    for h in 1..nb {
+        let body = std.buf.filled(nb, false)
+        body.set(h, true)
+        let size: u64 = 1
+        for p in preds[h] {
+            if p < h { continue }
+            let seen = std.buf.filled(nb, false)
+            seen.set(h, true)
+            let todo: Vec<u64> = [p]
+            let next: u64 = 0
+            while next < todo.len() {
+                let b = todo[next]
+                next += 1
+                if seen.get(b) { continue }
+                seen.set(b, true)
+                for q in preds[b] { todo.push(q) }
+            }
+            if seen.get(0) { continue }
+            for b in 0..nb { if seen.get(b) && !body.get(b) { body.set(b, true); size += 1 } }
+        }
+        if size > 1 && loop_cost(f, ops, t, body) <= GUARD_LOOP_COST { loops.push(GuardLoop { header: h, body, size }) }
+    }
+    loops.sort_by { a, b => std.Ord.cmp(b.size, a.size) }
+    loops
+}
+
+/// Roughly the instructions LLVM would copy to unswitch loop `body`: whole-slot moves, constants and
+/// casts vanish into registers, and an indexed access is an address and a load or store.
+priv fn loop_cost(f: BirFunction, ops: Vec<BirOp>, t: WordTables, body: buf<bool>) -> u64 {
+    let cost: u64 = 0
+    for b in 0..f.blocks.len() {
+        if !body.get(b) { continue }
+        for j in 0..f.blocks[b].insts.len() {
+            match ops[t.start.get(b) + j] {
+                BirOp.Const { .. } | BirOp.Copy { .. } | BirOp.Cast { .. } | BirOp.SliceLen { .. } => ()
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => if place.projections.len() > 0 { cost += 2 }
+                BirOp.Call { .. } | BirOp.CallFn { .. } => cost += 10
+                BirOp.Binary { op: BirBinOp.RotateLeft | BirBinOp.RotateRight, .. } => cost += 3
+                _ => cost += 1
+            }
+        }
+    }
+    cost
+}
+
+/// The one checked index of `place`, and the slot whose slice it indexes.
+priv fn checked_index(f: BirFunction, m: BirModule, place: BirPlace) -> Option<u32> {
+    let index: Option<u32> = .None
+    for p in place.projections {
+        match p {
+            BirProj.Index { index: at, bounds: Bounds.Checked, .. } if index is .None => { index = .Some(at) }
+            BirProj.Deref { .. } if index is .None => ()
+            _ => return .None
+        }
+    }
+    if slice_slot(f, m, place.root) { index } else { .None }
+}
+
+/// Whether slot `slot` holds a slice of elements that take space, itself or through one borrow.
+priv fn slice_slot(f: BirFunction, m: BirModule, slot: u32) -> bool {
+    let ty = f.slots[slot.to_u64()].ty
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Slice { .. } => true
+        BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => m.types[elem.to_u64()] is BirTypeNode.Slice { .. }
+        _ => false
+    }
+}
+
+/// Whether nothing in `body` can change the length in `slot`: it is only indexed or measured there.
+priv fn length_kept(f: BirFunction, ops: Vec<BirOp>, t: WordTables, body: buf<bool>, slot: u32) -> bool {
+    let defs: Vec<u32> = []
+    let reads: Vec<u32> = []
+    let slots: Vec<u32> = []
+    for b in 0..f.blocks.len() {
+        if !body.get(b) { continue }
+        for j in 0..f.blocks[b].insts.len() {
+            let op = ops[t.start.get(b) + j]
+            match op {
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } if place.projections.len() > 0 => {
+                    let indexed: bool = for p in place.projections { if p is BirProj.Index { .. } { break true } } else { false }
+                    if indexed { continue }
+                }
+                BirOp.SliceLen { .. } => continue
+                _ => ()
+            }
+            defs.clear(); reads.clear(); slots.clear()
+            home_push_operands(op, mut defs, mut reads, mut slots)
+            if slots.contains(slot) { return false }
+        }
+    }
+    true
+}
+
+priv fn add_node(mut nodes: Vec<GuardNode>, node: GuardNode) -> u64 {
+    nodes.push(node)
+    nodes.len() - 1
+}
+
+/// `bound` as one node, with its offset added in.
+priv fn whole_bound(mut nodes: Vec<GuardNode>, bound: IndexBound) -> u64 {
+    if bound.offset == 0 { return bound.node }
+    let by = add_node(mut nodes, GuardNode.Const { value: bound.offset })
+    add_node(mut nodes, GuardNode.Add { lhs: bound.node, rhs: by })
+}
+
+/// Whether registers `a` and `b` are the same arithmetic over the same whole slots and constants.
+/// The slots go into `slots`; `after` drops to the earliest load of `a`.
+priv fn same_value(ops: Vec<BirOp>, t: WordTables, a: u32, b: u32, mut slots: Vec<u32>, mut after: u64, depth: u64) -> bool {
+    if depth == 0 { return false }
+    let .Some(da) = t.defs[a.to_u64()] else { return false }
+    let .Some(db) = t.defs[b.to_u64()] else { return false }
+    match (ops[da.flat], ops[db.flat]) {
+        (BirOp.Const { .. }, BirOp.Const { .. }) => unsigned_const(ops[da.flat]) is .Some(x) && unsigned_const(ops[db.flat]) is .Some(y) && x == y
+        (BirOp.LoadPlace { .. }, BirOp.LoadPlace { .. }) => {
+            if word_slot_of(ops[da.flat]) is .Some(x) && word_slot_of(ops[db.flat]) is .Some(y) && x == y && column_of(t, x) is .Some {
+                slots.push(x)
+                if da.flat < after { after = da.flat }
+                true
+            } else { false }
+        }
+        (BirOp.Binary { op: oa, lhs: la, rhs: ra, .. }, BirOp.Binary { op: ob, lhs: lb, rhs: rb, .. }) =>
+            ((is_plain_add(oa) && is_plain_add(ob)) || (is_plain_mul(oa) && is_plain_mul(ob)))
+                && same_value(ops, t, la, lb, mut slots, mut after, depth - 1) && same_value(ops, t, ra, rb, mut slots, mut after, depth - 1)
+        _ => false
+    }
+}
+
+priv fn is_plain_add(op: BirBinOp) -> bool { op is BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap }
+priv fn is_plain_mul(op: BirBinOp) -> bool { op is BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap }
+
+/// What the branches on the only way into the block of `reg`'s definition prove about it: a register
+/// it is at most, and how far below it. Each compare is matched against `reg` as a whole, or against
+/// `reg` plus a constant, with nothing stored in between to the slots they are computed from.
+priv fn entry_limit(f: BirFunction, m: BirModule, ops: Vec<BirOp>, t: WordTables, facts: GuardFacts, reg: u32) -> Option<(u32, u64)> {
+    let .Some(d) = t.defs[reg.to_u64()] else { return .None }
+    // The blocks walked back through, each with the position its stores matter up to.
+    let path: Vec<(u64, u64)> = [(d.block, d.flat)]
+    let b = d.block
+    for _step in 0..GUARD_BACK_BLOCKS {
+        if facts.preds[b].len() != 1 { return .None }
+        let p = facts.preds[b][0]
+        if p == d.block { return .None }
+        let end = t.start.get(p) + f.blocks[p].insts.len()
+        if f.blocks[p].term is BirTerminator.Branch { cond, then_bb, else_bb, .. } && then_bb == f.blocks[b].id && else_bb != then_bb
+            && t.defs[cond.to_u64()] is .Some(cd) && cd.block == p && ops[cd.flat] is BirOp.Binary { operand_ty, op, lhs, rhs, .. } && unsigned_scalar_of(m, operand_ty) is .Some {
+            let order: Option<(u32, u32, u64)> = match op {
+                BirBinOp.Lt => .Some((lhs, rhs, 1))
+                BirBinOp.Le => .Some((lhs, rhs, 0))
+                BirBinOp.Gt => .Some((rhs, lhs, 1))
+                BirBinOp.Ge => .Some((rhs, lhs, 0))
+                _ => .None
+            }
+            if order is .Some((low, high, below)) {
+                if value_held(ops, t, facts, low, reg, p, end, path) { return .Some((high, below)) }
+                if t.defs[low.to_u64()] is .Some(ld) && ops[ld.flat] is BirOp.Binary { op: sum, lhs: base, rhs: step, .. } && is_plain_add(sum)
+                    && const_value(t, ops, step) is .Some(by) && by <= GUARD_SUB_MAX && value_held(ops, t, facts, base, reg, p, end, path) {
+                    return .Some((high, below + by))
+                }
+            }
+        }
+        path.push((p, end))
+        b = p
+    }
+    .None
+}
+
+/// Whether `low`, computed in block `p`, still equals `reg` after the rest of `p` and `path`.
+priv fn value_held(ops: Vec<BirOp>, t: WordTables, facts: GuardFacts, low: u32, reg: u32, p: u64, end: u64, path: Vec<(u64, u64)>) -> bool {
+    let slots: Vec<u32> = []
+    let after = std.u64.MAX
+    if !same_value(ops, t, low, reg, mut slots, mut after, REFINE_DEPTH) { return false }
+    if slots.len() == 0 || after < t.start.get(p) || after >= end { return false }
+    for s in slots {
+        for w in facts.stores[s.to_u64()] {
+            if w > after && w < end { return false }
+            for (b, upto) in path { if w >= t.start.get(b) && w < upto { return false } }
+        }
+    }
+    true
+}
+
+/// The value a slot enters loop `l` with: the register its last store before the loop writes, when
+/// that store is on the only way in and what it stores is a constant or a slot nothing writes from
+/// there on.
+priv fn entry_store(f: BirFunction, ops: Vec<BirOp>, t: WordTables, facts: GuardFacts, l: GuardLoop, slot: u32) -> Option<u32> {
+    let into: Option<u64> = .None
+    for p in facts.preds[l.header] {
+        if l.body.get(p) { continue }
+        if into is .Some { return .None }
+        into = .Some(p)
+    }
+    let .Some(b) = into else { return .None }
+    let path: Vec<u64> = []
+    for _step in 0..GUARD_BACK_BLOCKS {
+        path.push(b)
+        let end = t.start.get(b) + f.blocks[b].insts.len()
+        let last: Option<u64> = .None
+        for w in facts.stores[slot.to_u64()] { if w >= t.start.get(b) && w < end { last = .Some(w) } }
+        if last is .Some(w) {
+            let BirOp.StorePlace { src, .. } = ops[w] else { return .None }
+            let .Some(d) = t.defs[src.to_u64()] else { return .None }
+            if ops[d.flat] is BirOp.Const { .. } { return .Some(src) }
+            let .Some(from) = word_slot_of(ops[d.flat]) else { return .None }
+            if d.block != b { return .None }
+            for s in facts.stores[from.to_u64()] {
+                if l.body.get(t.block_of.get(s)) || (s > d.flat && s < end) { return .None }
+                for q in path { if q != b && t.block_of.get(s) == q { return .None } }
+            }
+            return .Some(src)
+        }
+        if facts.preds[b].len() != 1 || b == 0 { return .None }
+        b = facts.preds[b][0]
+        if path.contains(b) { return .None }
+    }
+    .None
+}
+
+/// The one bound two values share, or the larger of both.
+priv fn either_bound(mut nodes: Vec<GuardNode>, a: IndexBound, b: IndexBound) -> IndexBound {
+    let top = if a.top > b.top { a.top } else { b.top }
+    if a.offset == b.offset && same_node(nodes, a.node, b.node) { return IndexBound { top, ..a } }
+    let node = add_node(mut nodes, GuardNode.Max { lhs: a.node, lhs_offset: a.offset, rhs: b.node, rhs_offset: b.offset })
+    IndexBound { node, offset: 0, top }
+}
+
+priv fn same_node(nodes: Vec<GuardNode>, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    match (nodes[a], nodes[b]) {
+        (GuardNode.Const { value: x }, GuardNode.Const { value: y }) => x == y
+        (GuardNode.Slot { slot: x }, GuardNode.Slot { slot: y }) | (GuardNode.Len { slot: x }, GuardNode.Len { slot: y }) => x == y
+        _ => false
+    }
+}
+
+/// The bound of `reg` over values that `body` never changes, or `None`.
+priv fn index_bound(
+    f: BirFunction, m: BirModule, ops: Vec<BirOp>, t: WordTables, st: WordState, facts: GuardFacts, l: GuardLoop,
+    mut nodes: Vec<GuardNode>, reg: u32, depth: u64,
+) -> Option<IndexBound> {
+    if depth == 0 { return .None }
+    let .Some(d) = t.defs[reg.to_u64()] else { return .None }
+    let small = st.regs.get(reg.to_u64())
+    if small <= GUARD_SMALL_INDEX && !(ops[d.flat] is BirOp.LoadPlace { .. }) {
+        return .Some(IndexBound { node: add_node(mut nodes, GuardNode.Const { value: small }), offset: 0, top: small })
+    }
+    // A branch before the loop compared values that may have been stored over on the way in.
+    if l.body.get(d.block) && !(ops[d.flat] is BirOp.Const { .. }) && entry_limit(f, m, ops, t, facts, reg) is .Some((high, below)) {
+        let mark = nodes.len()
+        if high != reg && index_bound(f, m, ops, t, st, facts, l, mut nodes, high, depth - 1) is .Some(h) {
+            return .Some(IndexBound { node: h.node, offset: h.offset.wrapping_sub(below), top: h.top })
+        }
+        nodes.truncate(mark)
+    }
+    match ops[d.flat] {
+        BirOp.Const { .. } => match unsigned_const(ops[d.flat]) {
+            .Some(value) => .Some(IndexBound { node: add_node(mut nodes, GuardNode.Const { value }), offset: 0, top: value })
+            .None => .None
+        }
+        BirOp.Copy { src, .. } => index_bound(f, m, ops, t, st, facts, l, mut nodes, src, depth - 1)
+        BirOp.Cast { src_ty, kind: BirCastKind.IntExtendUnsigned, src, .. } if unsigned_scalar_of(m, src_ty) is .Some =>
+            index_bound(f, m, ops, t, st, facts, l, mut nodes, src, depth - 1)
+        BirOp.SliceLen { place, .. } => {
+            if !slice_slot(f, m, place.root) || !length_kept(f, ops, t, l.body, place.root) { return .None }
+            for p in place.projections { if !(p is BirProj.Deref { .. }) { return .None } }
+            .Some(IndexBound { node: add_node(mut nodes, GuardNode.Len { slot: place.root }), offset: 0, top: st.regs.get(reg.to_u64()) })
+        }
+        BirOp.Binary { operand_ty, op, lhs, rhs, .. } if unsigned_scalar_of(m, operand_ty) is .Some => {
+            let add = is_plain_add(op)
+            let mul = is_plain_mul(op)
+            if op is BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap {
+                let .Some(by) = const_value(t, ops, rhs) else { return .None }
+                if by > GUARD_SUB_MAX { return .None }
+                let .Some(a) = index_bound(f, m, ops, t, st, facts, l, mut nodes, lhs, depth - 1) else { return .None }
+                return .Some(IndexBound { node: a.node, offset: a.offset.wrapping_sub(by), top: a.top })
+            }
+            if !add && !mul { return .None }
+            let .Some(a) = index_bound(f, m, ops, t, st, facts, l, mut nodes, lhs, depth - 1) else { return .None }
+            let .Some(b) = index_bound(f, m, ops, t, st, facts, l, mut nodes, rhs, depth - 1) else { return .None }
+            let top = if add { sum_or_max(a.top, b.top) } else { product_or_max(a.top, b.top) }
+            if top == std.u64.MAX { return .None }
+            if add {
+                return .Some(IndexBound { node: add_node(mut nodes, GuardNode.Add { lhs: a.node, rhs: b.node }), offset: a.offset.wrapping_add(b.offset), top })
+            }
+            let lw = whole_bound(mut nodes, a)
+            let rw = whole_bound(mut nodes, b)
+            .Some(IndexBound { node: add_node(mut nodes, GuardNode.Mul { lhs: lw, rhs: rw }), offset: 0, top })
+        }
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 && column_of(t, place.root) is .Some => {
+            let slot = place.root
+            let stores = facts.stores[slot.to_u64()]
+            let written: bool = for w in stores { if l.body.get(t.block_of.get(w)) { break true } } else { false }
+            let top = st.regs.get(reg.to_u64())
+            if !written && !facts.usable.get(slot.to_u64()) { return .None }
+            if !written { return .Some(IndexBound { node: add_node(mut nodes, GuardNode.Slot { slot }), offset: 0, top }) }
+            // With no store outside the loop, every load is preceded by one inside it on this entry:
+            // a path around them all would read the slot before anything was stored.
+            let before: bool = is_param_slot(f, slot) || for w in stores { if !l.body.get(t.block_of.get(w)) { break true } } else { false }
+            let first: Option<IndexBound> = .None
+            if before {
+                let .Some(src) = entry_store(f, ops, t, facts, l, slot) else { return .None }
+                let .Some(at_entry) = index_bound(f, m, ops, t, st, facts, l, mut nodes, src, depth - 1) else { return .None }
+                first = .Some(at_entry)
+            }
+            for w in stores {
+                if !l.body.get(t.block_of.get(w)) { continue }
+                let BirOp.StorePlace { src, .. } = ops[w] else { return .None }
+                let .Some(bound) = index_bound(f, m, ops, t, st, facts, l, mut nodes, src, depth - 1) else { return .None }
+                first = .Some(match first { .Some(other) => either_bound(mut nodes, bound, other), .None => bound })
+            }
+            first
+        }
+        _ => .None
+    }
+}
+
+/// Adds the test that an index within `bound` is inside the container in slot `len`.
+///
+/// `index <= node + offset` is in range when `node + offset < length`. A small negative offset goes
+/// to the other side, where it cannot wrap, and each side of a maximum gets its own test.
+priv fn push_guard_site(mut guard: LoopGuard, bound: IndexBound, len: u32) {
+    if guard.nodes[bound.node] is GuardNode.Max { lhs, lhs_offset, rhs, rhs_offset } {
+        push_guard_site(mut guard, IndexBound { node: lhs, offset: lhs_offset.wrapping_add(bound.offset), top: bound.top }, len)
+        push_guard_site(mut guard, IndexBound { node: rhs, offset: rhs_offset.wrapping_add(bound.offset), top: bound.top }, len)
+        return
+    }
+    let slack = 0u64.wrapping_sub(bound.offset)
+    if slack <= GUARD_SLACK_MAX {
+        guard.sites.push(GuardSite { limit: bound.node, slack, len })
+    } else {
+        let limit = whole_bound(mut guard.nodes, bound)
+        guard.sites.push(GuardSite { limit, slack: 0, len })
+    }
+}
+
+/// Adds to `plan` a guard for every loop whose checks have a bound the loop does not change.
+priv fn plan_loop_guards(f: BirFunction, m: BirModule, ops: Vec<BirOp>, t: WordTables, st: WordState, usable: buf<bool>, mut plan: WordPlan) {
+    let nb = f.blocks.len()
+    if nb < 2 || nb > GUARD_BLOCK_CAP { return }
+    let sites: Vec<(u64, u32, u32)> = []
+    for i in 0..ops.len() {
+        if !st.reached.get(t.block_of.get(i)) { continue }
+        match ops[i] {
+            BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } if place.projections.len() > 0 =>
+                if checked_index(f, m, place) is .Some(index) && const_value(t, ops, index) is .None { sites.push((i, index, place.root)) }
+            _ => ()
+        }
+    }
+    if sites.len() == 0 { return }
+    let ids = block_id_map(f.blocks)
+    let preds: Vec<Vec<u64>> = []
+    for _b in 0..nb { preds.push([]) }
+    let succs: Vec<u32> = []
+    for b in 0..nb {
+        if !st.reached.get(b) { continue }
+        succs.clear()
+        term_push_succs(f.blocks[b].term, mut succs)
+        for s in succs { if block_dense_index(ids, s) is .Some(to) { preds[to].push(b) } }
+    }
+    let loops = guard_loops(f, ops, t, preds)
+    if loops.len() == 0 { return }
+    let stores: Vec<Vec<u64>> = []
+    for _s in 0..f.slots.len() { stores.push([]) }
+    for i in 0..ops.len() {
+        if ops[i] is BirOp.StorePlace { .. } && word_slot_of(ops[i]) is .Some(slot) { stores[slot.to_u64()].push(i) }
+    }
+    let facts = GuardFacts { preds, stores, usable: usable.clone() }
+    for (at, index, root) in sites {
+        let b = t.block_of.get(at)
+        for l in loops {
+            if !l.body.get(b) || !length_kept(f, ops, t, l.body, root) { continue }
+            let g = for i in 0..plan.guards.len() { if plan.guards[i].header == l.header { break i } } else {
+                plan.guards.push(LoopGuard { header: l.header, nodes: [], sites: [] })
+                plan.guards.len() - 1
+            }
+            if plan.guards[g].sites.len() >= GUARD_SITE_CAP { continue }
+            let mark = plan.guards[g].nodes.len()
+            match index_bound(f, m, ops, t, st, facts, l, mut plan.guards[g].nodes, index, GUARD_DEPTH) {
+                .Some(bound) => {
+                    push_guard_site(mut plan.guards[g], bound, root)
+                    plan.guarded.push((at, l.header))
+                    break
+                }
+                .None => plan.guards[g].nodes.truncate(mark)
+            }
+        }
+    }
+}
+
+/// Writes at the top of header block `b` whether a check its guard answers for could fail.
+pub fn emit_loop_guard(mut out: str, mut fe: FnEmitter, m: BirModule, f: BirFunction, plan: WordPlan, b: u64) {
+    for g in plan.guards {
+        if g.header != b || g.sites.len() == 0 { continue }
+        let n = fresh_tmp(mut fe)
+        let names: Vec<str> = []
+        for i in 0..g.nodes.len() {
+            let name = "%hg${n}_$i"
+            match g.nodes[i] {
+                GuardNode.Const { value } => { names.push("$value"); continue }
+                GuardNode.Slot { slot } => emit_guard_slot(mut out, fe, m, f, plan, name, slot)
+                GuardNode.Len { slot } => emit_guard_len(mut out, fe, name, slot)
+                GuardNode.Add { lhs, rhs } => inst_ir3(mut out, fe, "  ~0 = add i64 ~1, ~2", name, names[lhs], names[rhs])
+                GuardNode.Max { lhs, lhs_offset, rhs, rhs_offset } => {
+                    inst_ir3(mut out, fe, "  ~0.l = add i64 ~1, ~2", name, names[lhs], "$lhs_offset")
+                    inst_ir3(mut out, fe, "  ~0.r = add i64 ~1, ~2", name, names[rhs], "$rhs_offset")
+                    inst_ir1(mut out, fe, "  ~0.c = icmp ugt i64 ~0.l, ~0.r", name)
+                    inst_ir1(mut out, fe, "  ~0 = select i1 ~0.c, i64 ~0.l, i64 ~0.r", name)
+                }
+                GuardNode.Mul { lhs, rhs } => inst_ir3(mut out, fe, "  ~0 = mul i64 ~1, ~2", name, names[lhs], names[rhs])
+            }
+            names.push(name)
+        }
+        let any = "false"
+        for i in 0..g.sites.len() {
+            let len = "%hgl${n}_$i"
+            emit_guard_len(mut out, fe, "${len}.l", g.sites[i].len)
+            inst_ir3(mut out, fe, "  ~0 = add nuw nsw i64 ~1, ~2", len, "${len}.l", "${g.sites[i].slack}")
+            inst_ir2(mut out, fe, "  %hgc${n}_$i = icmp uge i64 ~0, ~1", names[g.sites[i].limit], len)
+            inst_ir1(mut out, fe, "  %hgo${n}_$i = or i1 ~0, %hgc${n}_$i", any)
+            any = "%hgo${n}_$i"
+        }
+        inst_ir1(mut out, fe, "  %hguard_$b = or i1 ~0, false", any)
+    }
+}
+
+/// Loads slot `slot` zero-extended to `i64` into `name`.
+priv fn emit_guard_slot(mut out: str, fe: FnEmitter, m: BirModule, f: BirFunction, plan: WordPlan, name: str, slot: u32) {
+    let at = ir_id("%slot_", slot.to_u64())
+    let ty: str = if plan.slots.contains(slot) { "i32" } else { llvm_scalar(body_scalar(m, f.slots[slot.to_u64()].ty)) }
+    if ty == "i64" { inst_ir2(mut out, fe, "  ~0 = load i64, ptr ~1, align 8", name, at); return }
+    inst_ir3(mut out, fe, "  ~0.w = load ~1, ptr ~2", name, ty, at)
+    inst_ir2(mut out, fe, "  ~0 = zext ~1 ~0.w to i64", name, ty)
+}
+
+/// Writes the length of the slice in slot `slot` into `name`.
+priv fn emit_guard_len(mut out: str, fe: FnEmitter, name: str, slot: u32) {
+    match fe.frame.slots[slot.to_u64()] {
+        SlotStorage.SsaSlice { len, .. } => inst_ir2(mut out, fe, "  ~0 = add i64 ~1, 0", name, len)
+        SlotStorage.Ptr { name: at } if at.starts_with("%") => {
+            inst_ir2(mut out, fe, "  ~0.p = getelementptr inbounds { ptr, i64 }, ptr ~1, i32 0, i32 1", name, at)
+            inst_ir1(mut out, fe, "  ~0.w = load i32, ptr ~0.p, align 8", name)
+            inst_ir1(mut out, fe, "  ~0 = zext i32 ~0.w to i64", name)
+        }
+        _ => inst_ir1(mut out, fe, "  ~0 = add i64 0, 0", name)
+    }
+}
+
+/// The guard the check of the op at `flat` may lean on, or `""`.
+pub fn loop_guard_at(plan: WordPlan, flat: u64) -> str {
+    for (at, header) in plan.guarded { if at == flat { break "%hguard_$header" } } else { "" }
+}

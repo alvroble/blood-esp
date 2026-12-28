@@ -98,6 +98,19 @@ pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
     out.push("  call void @__blood_trap_"); out.push(kind); out.push("(ptr "); out.push(site); out.push(") #1"); push_inst_end(mut out, fe); out.push("  unreachable"); push_inst_end(mut out, fe)
 }
 
+/// Whether a 32-bit unsigned overflow is best tested by a plain compare of the operands before the
+/// arithmetic. Xtensa has no carry flag and builds the flag of `llvm.uadd.with.overflow` in a
+/// register before it branches on it. LLVM turns a compare beside or after the `add` back into that
+/// intrinsic, so the test comes first and in its own block.
+pub fn branches_on_overflow(target: LlvmTarget) -> bool { target is LlvmTarget.XtensaEsp32S3 }
+
+/// Names the `i32` `value` as `name` through an empty `asm`, which costs no instruction but keeps
+/// LLVM from folding a later compare back into how `value` was made: on Xtensa that would build a
+/// flag in a register, or compare 64 bits, where testing the word is one branch.
+pub fn emit_opaque_word(mut out: str, fe: FnEmitter, name: str, value: str) {
+    emit_ir2(mut out, fe, "  ~0 = call i32 asm \"\", \"=r,0\"(i32 ~1)\n", 0, name, value)
+}
+
 /// A checked op's guard edges: branch on the condition, trap on the bad label, land on the ok.
 pub struct TrapGuard { cond: str, bad: str, ok: str }
 
@@ -243,6 +256,16 @@ pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands
     let d: str = x.d
     let sign: bool = is_signed_int(x.sc); let bw: u64 = bit_width(x.sc)
     match op {
+        BirBinOp.IntAddChecked | BirBinOp.IntSubChecked if !sign && bw == 32 && branches_on_overflow(fe.target) => {
+            let n: u64 = fresh_tmp(mut fe)
+            let add: bool = op is BirBinOp.IntAddChecked
+            if add {
+                emit_ir2(mut out, fe, "  %ovn_~n = xor ~0 ~1, -1\n", n, ty, r)
+                emit_ir2(mut out, fe, "  %ovb_~n = icmp ugt ~0 ~1, %ovn_~n\n", n, ty, l)
+            } else { emit_ir3(mut out, fe, "  %ovb_~n = icmp ult ~0 ~1, ~2\n", n, ty, l, r) }
+            trap_guard(mut out, mut fe, TrapGuard { cond: "%ovb_$n", bad: "ov_trap_$n", ok: "ov_ok_$n" }, "integer_overflow")
+            emit_ir4(mut out, fe, if add { "  ~0 = add nuw ~1 ~2, ~3\n" } else { "  ~0 = sub nuw ~1 ~2, ~3\n" }, n, d, ty, l, r)
+        }
         BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked => {
             let name: str = or_empty(overflow_op(op, sign)); let n: u64 = fresh_tmp(mut fe)
             out.push("  %ovp_"); out.push_u64(n); out.push(" = call { "); out.push(ty); out.push(", i1 } @llvm."); out.push(name); out.push(".with.overflow."); out.push(ty); out.push("("); out.push(ty); out.push(" "); out.push(l); out.push(", "); out.push(ty); out.push(" "); out.push(r); out.push(")"); push_inst_end(mut out, fe)

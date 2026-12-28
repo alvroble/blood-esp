@@ -410,7 +410,14 @@ pub fn push_buf_reserve(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule,
     let size = esa.size
     inst_ir1(mut out, fe, "  br label %bp_pre_~0", nid)
     push_ir_label_id(mut out, "bp_pre_", n)
-    inst_ir3(mut out, fe, "  %bpfull_~0 = icmp uge i64 ~1, ~2", nid, l, cap)
+    if loads_32_bit_lens(fe) && size > 0 {
+        // A buffer of elements that take space has a capacity below `2^32`, as its length does.
+        inst_ir2(mut out, fe, "  %bplw_~0 = trunc i64 ~1 to i32", nid, l)
+        inst_ir2(mut out, fe, "  %bpcw_~0 = trunc i64 ~1 to i32", nid, cap)
+        inst_ir1(mut out, fe, "  %bpfull_~0 = icmp uge i32 %bplw_~0, %bpcw_~0", nid)
+    } else {
+        inst_ir3(mut out, fe, "  %bpfull_~0 = icmp uge i64 ~1, ~2", nid, l, cap)
+    }
     inst_ir1(mut out, fe, "  br i1 %bpfull_~0, label %bp_grow_~0, label %bp_write_~0~T", nid)
     push_ir_label_id(mut out, "bp_grow_", n)
     inst_ir2(mut out, fe, "  %bpovf_~0 = icmp eq i64 ~1, -1", nid, l)

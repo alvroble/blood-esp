@@ -858,6 +858,9 @@ priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCal
         ExportCallMode.InvokeEh => ("invoke", "\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
         ExportCallMode.Call => ("call", "\n")
     }
+    // LLVM coalesces no registers in a function that calls `setjmp`, so a loop inlined here would
+    // copy its variables on every iteration. Chips without a wide core pay for each copy.
+    if target_is_esp_idf(target) && function_block_cycles(f).on_cycle.len() > 0 { call_tail = " noinline$call_tail" }
     let call_val: Option<str> = match abi.ret {
         RetAbi.Scalar { value: av } => {
             let llvm_ty = llvm_value_ty(av)

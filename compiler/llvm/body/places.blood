@@ -530,6 +530,16 @@ pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
 }
 
 pub fn bounds_branch_at(mut out: str, mut fe: FnEmitter, n: u64, idx: str, len: str) {
+    if fe.bounds_guard.len() > 0 {
+        // The flag comes first: LLVM unswitches the loop on it, and where it does not, an iteration
+        // still pays for one branch. After the compare, LLVM would fold a flag the compare implies.
+        let guard = fe.bounds_guard.clone()
+        emit_ir1(mut out, fe, "  br i1 ~0, label %idx_near_~n, label %idx_ok_~n~T\nidx_near_~:", n, guard)
+        emit_ir2(mut out, fe, "  %oob_~n = icmp uge i64 ~0, ~1\n  br i1 %oob_~n, label %idx_trap_~n, label %idx_ok_~n~T\nidx_trap_~:", n, idx, len)
+        rt_bounds_trap_idx(mut out, mut fe, idx, len)
+        emit_ir0(mut out, fe, "idx_ok_~:", n)
+        return
+    }
     emit_ir2(mut out, fe, "  %oob_~n = icmp uge i64 ~0, ~1\n  br i1 %oob_~n, label %idx_trap_~n, label %idx_ok_~n~T\nidx_trap_~:", n, idx, len)
     rt_bounds_trap_idx(mut out, mut fe, idx, len)
     emit_ir0(mut out, fe, "idx_ok_~:", n)
