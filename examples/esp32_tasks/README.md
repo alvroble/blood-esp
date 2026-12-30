@@ -21,7 +21,7 @@ locks and channels may block: do not use them in an interrupt.
 
 | Board | Times as fast |
 | --- | --- |
-| ESP32-P4 at 360 MHz | 1.93 |
+| ESP32-P4 at 360 MHz | 1.86 |
 | ESP32-S3 at 160 MHz, 16 KB instruction cache (the default) | 1.32 |
 | ESP32-S3 at 160 MHz, 32 KB instruction cache | 1.65 |
 

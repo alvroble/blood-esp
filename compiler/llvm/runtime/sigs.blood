@@ -368,7 +368,8 @@ pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, cpu: TargetCpuAttrs) ->
 ///   (192 B, align 8; MSVC `_JBLEN = 24` `u64`s), restore via `@longjmp(ptr, i32)`.
 /// - `Aarch64Linux`: 1-arg `i32 @_setjmp(ptr) returns_twice` (320 B, align 16; covers glibc/musl
 ///   312 B `sizeof(jmp_buf)`), restore via `@_longjmp(ptr, i32)`.
-/// - `XtensaEsp32S3`: the runtime's own pair ([[push_xtensa_setjmp]]), 1-arg like Unix.
+/// - `XtensaEsp32S3`, `Riscv32Esp32P4`: the runtime's own pair ([[push_xtensa_setjmp]],
+///   [[push_riscv_fpu_setjmp]]), 1-arg like Unix.
 /// - Other Unix / Wasm: 1-arg `i32 @_setjmp(ptr) returns_twice` (256 B, align 16; covers Bionic
 ///   arm64 256 B, glibc x86_64 200 B, Darwin arm64 192 B / x86_64 148 B, wasi-libc 164 B),
 ///   restore via `@_longjmp(ptr, i32)`.
@@ -413,7 +414,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             jmp_buf_bytes: 192,
             jmp_buf_align: 8,
         }
-        LlvmTarget.XtensaEsp32S3 => TargetSetjmpAbi {
+        LlvmTarget.XtensaEsp32S3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
             setjmp_sym: "__blood_setjmp",
             longjmp_sym: "__blood_longjmp",
             setjmp_decl: "declare i32 @__blood_setjmp(ptr) returns_twice nounwind",
@@ -421,11 +422,11 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
             frame_intrinsic_sym: .None,
             frame_intrinsic_decl: .None,
             frame_call_ir: .None,
-            jmp_buf_bytes: 36,
+            jmp_buf_bytes: if t is LlvmTarget.XtensaEsp32S3 { 36 } else { 108 },
             jmp_buf_align: 4,
         }
         // newlib spells the pair without the BSD underscore; its RISC-V `jmp_buf` is 304 bytes.
-        LlvmTarget.Riscv32Esp32C3 | LlvmTarget.Riscv32Esp32P4 => TargetSetjmpAbi {
+        LlvmTarget.Riscv32Esp32C3 => TargetSetjmpAbi {
             setjmp_sym: "setjmp",
             longjmp_sym: "longjmp",
             setjmp_decl: "declare i32 @setjmp(ptr) returns_twice nounwind",

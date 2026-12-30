@@ -283,6 +283,49 @@ pub fn push_xtensa_setjmp(mut out: str) {
     ] { out.push("module asm \"$line\"\n") }
 }
 
+/// `__blood_setjmp` and `__blood_longjmp` for the ESP32-P4, the one RISC-V chip here with an FPU.
+///
+/// FreeRTOS pins a task to the core it is on the first time it touches a floating-point register,
+/// for good, and newlib's `setjmp` always saves those. Every Blood task arms a buffer as it starts, so
+/// two of them could be left to share one core while the other had nothing to do.
+///
+/// `__blood_setjmp` leaves the floating-point registers out for a task that has never used them: its
+/// FPU is off (`mstatus.FS`, bits 13 and 14) and no core is its own yet (`tskNO_AFFINITY`). With the
+/// FPU off alone, another task may just have taken it over. What the registers hold then is nobody's
+/// value, so there is nothing to put back. Words 0 to 13 of the buffer are `ra`, `sp` and `s0` to
+/// `s11`, word 14 says whether `fs0` to `fs11` follow.
+pub fn push_riscv_fpu_setjmp(mut out: str) {
+    for line in [
+        ".section .text.__blood_setjmp,\\22ax\\22,@progbits", ".balign 4", ".global __blood_setjmp",
+        ".type __blood_setjmp, @function", "__blood_setjmp:",
+        "sw ra, 0(a0)", "sw sp, 4(a0)", "sw s0, 8(a0)", "sw s1, 12(a0)", "sw s2, 16(a0)",
+        "sw s3, 20(a0)", "sw s4, 24(a0)", "sw s5, 28(a0)", "sw s6, 32(a0)", "sw s7, 36(a0)",
+        "sw s8, 40(a0)", "sw s9, 44(a0)", "sw s10, 48(a0)", "sw s11, 52(a0)",
+        "csrr t0, mstatus", "li t1, 0x6000", "and t0, t0, t1", "bnez t0, 1f",
+        "addi sp, sp, -16", "sw a0, 0(sp)", "sw ra, 4(sp)", "li a0, 0", "call xTaskGetCoreID",
+        "mv t0, a0", "lw a0, 0(sp)", "lw ra, 4(sp)", "addi sp, sp, 16",
+        "li t1, ${ESP_ANY_CORE}", "bne t0, t1, 1f", "sw zero, 56(a0)", "li a0, 0", "ret",
+        "1:", "li t0, 1", "sw t0, 56(a0)",
+        "fsw fs0, 60(a0)", "fsw fs1, 64(a0)", "fsw fs2, 68(a0)", "fsw fs3, 72(a0)", "fsw fs4, 76(a0)",
+        "fsw fs5, 80(a0)", "fsw fs6, 84(a0)", "fsw fs7, 88(a0)", "fsw fs8, 92(a0)", "fsw fs9, 96(a0)",
+        "fsw fs10, 100(a0)", "fsw fs11, 104(a0)",
+        "li a0, 0", "ret",
+        ".size __blood_setjmp, . - __blood_setjmp",
+        ".section .text.__blood_longjmp,\\22ax\\22,@progbits", ".balign 4", ".global __blood_longjmp",
+        ".type __blood_longjmp, @function", "__blood_longjmp:",
+        "lw t0, 56(a0)", "beqz t0, 1f",
+        "flw fs0, 60(a0)", "flw fs1, 64(a0)", "flw fs2, 68(a0)", "flw fs3, 72(a0)", "flw fs4, 76(a0)",
+        "flw fs5, 80(a0)", "flw fs6, 84(a0)", "flw fs7, 88(a0)", "flw fs8, 92(a0)", "flw fs9, 96(a0)",
+        "flw fs10, 100(a0)", "flw fs11, 104(a0)",
+        "1:",
+        "lw ra, 0(a0)", "lw sp, 4(a0)", "lw s0, 8(a0)", "lw s1, 12(a0)", "lw s2, 16(a0)",
+        "lw s3, 20(a0)", "lw s4, 24(a0)", "lw s5, 28(a0)", "lw s6, 32(a0)", "lw s7, 36(a0)",
+        "lw s8, 40(a0)", "lw s9, 44(a0)", "lw s10, 48(a0)", "lw s11, 52(a0)",
+        "mv a0, a1", "ret",
+        ".size __blood_longjmp, . - __blood_longjmp", ".text",
+    ] { out.push("module asm \"$line\"\n") }
+}
+
 /// `__emutls_get_address` for the thread-locals of an ESP-IDF archive, whose link sends its calls
 /// here (`--wrap`). Every guarded `@export` call reads several, and libgcc's version finds the task's
 /// table through ESP-IDF's `pthread_getspecific`, which masks interrupts and walks two lists.
