@@ -88,7 +88,7 @@ priv fn ps_request(pkgs: Vec<(str, blood.PkgMeta)>, mode: CacheMode) -> QueryReq
 priv fn ps_check_faults(pkgs: Vec<(str, blood.PkgMeta)>, units: Vec<(str, str, str)>, store: PsStore, mode: CacheMode) -> Vec<blood.drive_core.Fault> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault, blood_core.SourceFault, blood_core.ReadFault } {
     if store is .Fresh { let _ = ps_init_store()? }
     let owner = blood.store_v2.recover_tip("/ps-store")?
-    ps_ingest_into(mut owner, pkgs.clone(), units)?
+    ps_ingest_into(mut owner, pkgs, units)?
     let req = ps_request(pkgs, mode)
     let cs = QuerySession.check(move owner, req)?
     defer cs.close()
@@ -115,6 +115,85 @@ priv fn ps_user_pkg(root: str, is_root: bool) -> blood.PkgMeta {
         test_caps: 0u32
         root: root.clone()
         entry: ""
+    }
+}
+
+test "workspace: implicit try respects the whole-enum seal of origin-matching Option and Result" {
+    let std_pkg = ps_user_pkg("std", false)
+    std_pkg.trust = .Std
+    let pkgs: Vec<(str, blood.PkgMeta)> = [("std", std_pkg), ("app", ps_user_pkg("app", true))]
+    for qualifier in ["", "linear "] {
+        let app = """
+namespace app;
+pub struct Boom {}
+pub fn fail_one() -> u64 fails { Boom } { fail Boom {} }
+pub fn try_option() -> std.Option<u64> { try fail_one() }
+pub fn try_result() -> std.Result<u64, Boom> { try fail_one() }
+"""
+        let enums = """
+namespace std;
+pub ${qualifier}enum Option<T> { None, Some { value: T } }
+pub ${qualifier}enum Result<T, E> { Ok { value: T }, Err { error: E } }
+pub fn owner_option() -> Option<u64> { .Some(1u64) }
+pub fn owner_result() -> Result<u64, u64> { .Ok(1u64) }
+"""
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let faults = ps_check_faults(pkgs, [("std/option.blood", "std", enums), ("app/try.blood", "app", app)], .Fresh, .Cold)?
+                if qualifier == "" {
+                    assert faults.len() == 0
+                } else {
+                    let denied: Vec<str> = []
+                    for fault in faults {
+                        assert fault.why is .Rejected { diags } && diags.len() == 1 && diags[0].code is blood.Code.TypeMismatch
+                            && diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } && text.contains("a linear enum must be consumed")
+                        denied.push(fault.item.clone())
+                    }
+                    assert denied.len() == 2 && denied.contains("app.try_option") && denied.contains("app.try_result")
+                }
+            }
+        }
+    }
+}
+
+test "workspace: fallible callbacks respect private Option variants and payloads" {
+    let std_pkg = ps_user_pkg("std", false)
+    std_pkg.trust = .Std
+    let pkgs: Vec<(str, blood.PkgMeta)> = [("std", std_pkg), ("app", ps_user_pkg("app", true))]
+    let open = "None, Some { value: T }"
+    for variants in [open.clone(), "priv None, Some { value: T }", "None, Some { priv value: T }"] {
+        let app = """
+namespace app;
+pub struct CallbackError {}
+pub fn apply(f: (u64) -> u64 fails E) -> u64 fails E { f(1u64)? }
+pub fn boom_callback(n: u64) -> u64 fails { CallbackError } { fail CallbackError {} }
+pub fn named_callback() -> u64 fails { CallbackError } { apply(boom_callback)? }
+pub fn literal_callback() -> u64 fails { CallbackError } { apply({ n => boom_callback(n)? })? }
+"""
+        let enums = """
+namespace std;
+pub enum Option<T> { ${variants} }
+pub struct OwnerError {}
+pub fn owner_apply(f: (u64) -> u64 fails E) -> u64 fails E { f(1u64)? }
+pub fn owner_fail(n: u64) -> u64 fails { OwnerError } { fail OwnerError {} }
+pub fn owner_callback() -> u64 fails { OwnerError } { owner_apply(owner_fail)? }
+"""
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let faults = ps_check_faults(pkgs, [("std/option.blood", "std", enums), ("app/callback.blood", "app", app)], .Fresh, .Cold)?
+                if variants == open {
+                    assert faults.len() == 0
+                } else {
+                    let denied: Vec<str> = []
+                    for fault in faults {
+                        assert fault.why is .Rejected { diags } && diags.len() == 1 && diags[0].code is blood.Code.Syntax
+                            && diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } && text.contains("only its home may")
+                        denied.push(fault.item.clone())
+                    }
+                    assert denied.len() == 2 && denied.contains("app.named_callback") && denied.contains("app.literal_callback")
+                }
+            }
+        }
     }
 }
 
@@ -180,7 +259,7 @@ test "Ticket.spend" {
 test "workspace: another package claiming the same namespace cannot construct a priv field" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
-            let pkgs: Vec<(str, blood.PkgMeta)> = [("tls_a", ps_user_pkg("tls_a", false)), ("tls_b", ps_user_pkg("tls_b", true))]
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("tls_a", ps_user_pkg("tls_a", false)), ("tls_b", blood.PkgMeta { deps: ["tls_a"], ..ps_user_pkg("tls_b", true) })]
             let a_src = "namespace tls;\npub struct Sha2 { priv state: u64 }\n"
             let b_src = "namespace tls;\npub struct Hmac { inner: Sha2 }\npub fn Hmac.new() -> Hmac { Hmac { inner: Sha2 { state: 1 } } }\n"
             let bad = ps_check_units(pkgs, [("tls_a/src/sha2.blood", "tls_a", a_src), ("tls_b/src/hmac.blood", "tls_b", b_src)])?
@@ -265,7 +344,7 @@ test "workspace: qualified uppercase companion folds only when owner type exists
     let make = ("app/src/make.blood", "app", "namespace other;\nfn fh.Sub.make() -> fh.Door { fh.Door { pin: 1 } }\n")
 
     // No type named fh.Sub -> stays in fh.Sub and is refused.
-    let no_ty = ps_run(app.clone(), [door.clone(), make.clone()])?
+    let no_ty = ps_run(app, [door.clone(), make.clone()])?
     assert no_ty.len() == 1 && no_ty[0] == "fh.Sub.make"
 
     // Non-type fn fh.Sub does not fold fh.Sub.make into fh.
@@ -286,7 +365,7 @@ test "workspace: qualified uppercase companion folds only when owner type exists
     assert with_ty.len() == 0
 
     // Explicitly naming the current child namespace (owner == lexical) never folds even when the type exists.
-    let self_ns = ps_run(app.clone(), [
+    let self_ns = ps_run(app, [
         door.clone(),
         ("app/src/sub.blood", "app", "namespace fh;\npub struct Sub {}\n"),
         ("app/src/self.blood", "app", "namespace fh.Sub;\nfn fh.Sub.make() -> fh.Door { fh.Door { pin: 1 } }\n"),
@@ -300,7 +379,7 @@ test "workspace: qualified uppercase companion folds only when owner type exists
     assert root_with_ty.len() == 0
 
     // Cross-file qualified uppercase companion stays at home.
-    let cross_file = ps_run(app.clone(), [
+    let cross_file = ps_run(app, [
         ("app/src/box.blood", "app", "namespace a;\npub struct Boxed { priv x: u64 }\n"),
         ("app/src/ops.blood", "app", "namespace other;\nfn a.Boxed.new() -> a.Boxed { a.Boxed { x: 1 } }\n"),
     ])?
@@ -309,7 +388,7 @@ test "workspace: qualified uppercase companion folds only when owner type exists
     // Multi-dot nested qualifier checks the exact owner a.b.Foo.
     let nested_door = ("app/src/nd.blood", "app", "namespace a.b;\npub struct Door { priv pin: u64 }\n")
     let nested_make = ("app/src/nm.blood", "app", "namespace other;\nfn a.b.Foo.make() -> a.b.Door { a.b.Door { pin: 1 } }\n")
-    let nested_bad = ps_run(app.clone(), [nested_door.clone(), nested_make.clone()])?
+    let nested_bad = ps_run(app, [nested_door.clone(), nested_make.clone()])?
     assert nested_bad.len() == 1 && nested_bad[0] == "a.b.Foo.make"
     let nested_ok = ps_run(app, [nested_door, nested_make, ("app/src/nf.blood", "app", "namespace a.b;\npub struct Foo {}\n")])?
     assert nested_ok.len() == 0
@@ -321,7 +400,7 @@ test "workspace: root and explicitly qualified lowercase companions keep home ac
     // Root lowercase companion (same-file, priv same-file, and cross-file).
     assert ps_run(app.clone(), [("app/src/r.blood", "app", "struct st_Counter { priv n: u64 }\nfn st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n")])?.len() == 0
     assert ps_run(app.clone(), [("app/src/rp.blood", "app", "priv struct st_Counter { priv n: u64 }\nfn st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n")])?.len() == 0
-    assert ps_run(app.clone(), [
+    assert ps_run(app, [
         ("app/src/a.blood", "app", "pub struct st_Counter { priv n: u64 }\n"),
         ("app/src/b.blood", "app", "fn st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n"),
     ])?.len() == 0
@@ -329,7 +408,7 @@ test "workspace: root and explicitly qualified lowercase companions keep home ac
     // Explicitly qualified lowercase companion (same-file, priv same-file, and cross-file).
     assert ps_run(app.clone(), [("app/src/q.blood", "app", "namespace a;\nstruct st_Counter { priv n: u64 }\nfn a.st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n")])?.len() == 0
     assert ps_run(app.clone(), [("app/src/qp.blood", "app", "namespace a;\npriv struct st_Counter { priv n: u64 }\nfn a.st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n")])?.len() == 0
-    assert ps_run(app.clone(), [
+    assert ps_run(app, [
         ("app/src/qa.blood", "app", "namespace a;\npub struct st_Counter { priv n: u64 }\n"),
         ("app/src/qb.blood", "app", "namespace a;\nfn a.st_Counter.new() -> st_Counter { st_Counter { n: 0 } }\n"),
     ])?.len() == 0
@@ -357,10 +436,10 @@ test "workspace: adding or removing a companion owner type updates visibility ac
             let make = ("app/src/make.blood", "app", "namespace other;\nfn fh.Sub.make() -> fh.Door { fh.Door { pin: 1 } }\n")
             let sub = ("app/src/sub.blood", "app", "namespace fh;\npub struct Sub {}\n")
 
-            let r1 = ps_check_step(pkgs.clone(), [door.clone(), make.clone()])?
+            let r1 = ps_check_step(pkgs, [door.clone(), make.clone()])?
             assert r1.len() == 1 && r1[0] == "fh.Sub.make"
 
-            let r2 = ps_check_step(pkgs.clone(), [door.clone(), make.clone(), sub])?
+            let r2 = ps_check_step(pkgs, [door.clone(), make.clone(), sub])?
             assert r2.len() == 0
 
             let r3 = ps_check_step(pkgs, [door, make])?
@@ -416,7 +495,7 @@ priv fn ps_check_derive(pkgs: Vec<(str, blood.PkgMeta)>, units: Vec<(str, str, s
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let cuts = ps_init_store()?
             let owner = blood.store_v2.recover_tip("/ps-store")?
-            ps_ingest_into(mut owner, pkgs.clone(), units)?
+            ps_ingest_into(mut owner, pkgs, units)?
             let runtime: Vec<RuntimeRoot> = []
             let target_id: Option<blood_core.DefId> = .None
             for e in owner.admit_catalog()? {
@@ -1368,7 +1447,7 @@ test "workspace: private companions stay file-only against sibling child namespa
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/der.blood", batch: "app", text: der_src } }
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/sec.blood", batch: "app", text: sec_src } }
         ]
-    }, .WhenClean, 1)?
+    }, .Always, 1)?
     assert c.faults.len() == 2
     assert c.faults[0].path == "app/src/sib.blood" && c.faults[0].diags.len() == 1 && c.faults[0].diags[0].code is blood.Code.UnboundName
     assert c.faults[1].path == "app/src/sib.blood" && c.faults[1].diags.len() == 1 && c.faults[1].diags[0].code is blood.Code.UnboundName
@@ -1431,7 +1510,7 @@ test "workspace: undotted synthetic companions of private dotted types stay file
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/a.blood", batch: "app", text: a_pub_outer } }
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/sib.blood", batch: "app", text: sib_bad.clone() } }
         ]
-    }, .WhenClean, 1)?
+    }, .Always, 1)?
     assert c.faults.len() == 1
     assert c.faults[0].path == "app/src/sib.blood" && c.faults[0].diags.len() == 1 && c.faults[0].diags[0].code is blood.Code.UnboundName
     assert blood.ingest.NameLookup.lookup_priv_pkg(c.index, "app/src/sib.blood", meta.id, "a.Foo", "BarClient", trust) is .Missing
@@ -1472,7 +1551,7 @@ test "workspace: undotted synthetic companions of private dotted types stay file
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/q.blood", batch: "app", text: q_src } }
             .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/sib.blood", batch: "app", text: sib_bad } }
         ]
-    }, .WhenClean, 1)?
+    }, .Always, 1)?
     assert c3.faults.len() == 1 && c3.faults[0].path == "app/src/sib.blood" && c3.faults[0].diags[0].code is blood.Code.UnboundName
     assert blood.ingest.NameLookup.lookup_priv_pkg(c3.index, "app/src/sib.blood", meta.id, "a.Foo", "BarClient", trust) is .Missing
     assert blood.ingest.NameLookup.lookup_priv_pkg(c3.index, "app/src/q.blood", meta.id, "a.Foo", "BarClient", trust) is .Hit
@@ -1497,7 +1576,7 @@ test "workspace: private companion of self-cyclic dotted owner stays file-only" 
                 .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/sib_zz.blood", batch: "app", text: sib_zz.clone() } }
                 .Upsert { unit: blood.ingest.SourceUnit { path: "app/src/sib_zzz.blood", batch: "app", text: sib_zzz.clone() } }
             ]
-        }, .WhenClean, 1)?
+        }, .Always, 1)?
         assert c.faults.len() == 2
         for f in c.faults {
             assert (f.path == "app/src/sib_zz.blood" || f.path == "app/src/sib_zzz.blood")
@@ -1514,4 +1593,164 @@ test "workspace: private companion of self-cyclic dotted owner stays file-only" 
             assert pm.ns == "z" && pm.label == "z.z.make"
         } else { assert false }
     }
+}
+
+priv fn ps_privacy_details(
+    pkgs: Vec<(str, blood.PkgMeta)>,
+    units: Vec<(str, str, str)>,
+) -> Vec<str> fails {
+    std.sys.IoError,
+    blood.store_v2.DiskFault,
+    QueryFault,
+    blood.drive.ImportFault,
+    blood_core.SourceFault,
+    blood_core.ReadFault,
+} {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let out: Vec<str> = []
+            for fault in ps_check_faults(pkgs, units, .Fresh, .Cold)? {
+                let tag: str = if fault.why is .Rejected { diags }
+                    && diags.len() == 1
+                    && diags[0].code is .PrivacyViolation
+                    && diags[0].args.len() == 1
+                    && diags[0].args[0] is .Word { text }
+                {
+                    text.clone()
+                } else {
+                    match fault.why {
+                        .Rejected { diags } => if diags.len() > 0 {
+                            "rej:${blood.code_name(diags[0].code)}"
+                        } else {
+                            "rej:empty"
+                        }
+                        .Unsupported { .. } => "unsup"
+                        _ => "other"
+                    }
+                }
+                out.push("${fault.item}=${tag}")
+            }
+            let order = blood.sort_order<str>(out)
+            [out[i].clone() for i in order]
+        }
+    }
+}
+
+/// Lowercase, underscore-prefixed, and all-caps-owner enum variants lowered as `Field` over `Def`
+/// enforce the same `priv` and `linear` home-namespace seal as capitalized `EnumInit` variants.
+test "workspace: non-capitalized enum and variant spellings enforce priv and linear sealing" {
+    let pkgs: Vec<(str, blood.PkgMeta)> = [
+        ("pad", ps_user_pkg("pad", false)),
+        ("app", blood.PkgMeta { deps: ["pad"], ..ps_user_pkg("app", true) }),
+    ]
+    let pad_src = """
+namespace pad;
+pub enum Upper { Open, priv Secret }
+pub enum Lower { Open, open, priv secret, priv _secret }
+pub enum little { Open, priv Secret }
+pub enum _little { Open, priv Secret }
+pub enum KM { Open, priv secret }
+pub enum Gen<T> { Open(T), priv secret }
+pub linear struct Key { pub n: u64 }
+pub linear enum Ticket { mint, used { k: Key } }
+pub linear enum ticket { Mint, Used { k: Key } }
+pub struct Cfg { pub secret: u64 }
+pub const CFG: Cfg = Cfg { secret: 7 }
+pub fn consume_ticket(move t: Ticket) -> u64 {
+    match move t { .mint => 0, .used { k } => { let Key { n } = move k; n } }
+}
+pub fn consume_little_ticket(move t: ticket) -> u64 {
+    match move t { .Mint => 1, .Used { k } => { let Key { n } = move k; n } }
+}
+pub fn same_file_ok() -> u64 {
+    let _ = Upper.Secret
+    let _ = Lower.secret
+    let _ = Lower._secret
+    let _ = little.Secret
+    let _ = _little.Secret
+    let _ = KM.secret
+    let _g: Gen<u64> = Gen.secret
+    let t1 = Ticket.mint
+    let t2 = ticket.Mint
+    consume_ticket(move t1) + consume_little_ticket(move t2)
+}
+"""
+    let pad_sib = """
+namespace pad;
+pub fn sibling_file_ok() -> u64 {
+    let _ = pad.Lower.secret
+    let _ = pad.Lower._secret
+    let _ = pad.little.Secret
+    let _ = pad._little.Secret
+    let _ = pad.KM.secret
+    let _g: pad.Gen<u64> = pad.Gen.secret
+    let t1 = pad.Ticket.mint
+    let t2 = pad.ticket.Mint
+    consume_ticket(move t1) + consume_little_ticket(move t2)
+}
+"""
+    let pad_sub = """
+namespace pad.sub;
+pub fn sub_lower() -> pad.Lower { pad.Lower.secret }
+pub fn sub_ticket() -> u64 { let t = pad.Ticket.mint; pad.consume_ticket(move t) }
+"""
+    let app_src = """
+namespace app;
+pub fn ok_open() -> u64 {
+    let _ = pad.Lower.Open
+    let _ = pad.Lower.open
+    let _ = pad.little.Open
+    pad.CFG.secret
+}
+pub fn bad_upper() -> pad.Upper { pad.Upper.Secret }
+pub fn bad_lower() -> pad.Lower { pad.Lower.secret }
+pub fn bad_lower_under() -> pad.Lower { pad.Lower._secret }
+pub fn bad_little() -> pad.little { pad.little.Secret }
+pub fn bad_under_little() -> pad._little { pad._little.Secret }
+pub fn bad_caps_lower() -> pad.KM { pad.KM.secret }
+pub fn bad_gen() -> pad.Gen<u64> { pad.Gen.secret }
+pub fn bad_gen_explicit() -> pad.Gen<u64> { pad.Gen<u64>.secret }
+pub fn bad_ticket() -> u64 { let k = pad.Ticket.mint; pad.consume_ticket(move k) }
+pub fn bad_little_ticket() -> u64 { let t = pad.ticket.Mint; pad.consume_little_ticket(move t) }
+pub fn bad_dot_lower() -> pad.Lower { .secret }
+pub fn bad_dot_ticket() -> u64 { pad.consume_ticket(.mint) }
+pub const BAD_CONST: pad.Lower = pad.Lower.secret
+"""
+    let spoof_src = """
+namespace pad;
+pub fn spoof_lower() -> Lower { Lower.secret }
+pub fn spoof_ticket() -> u64 { let t = Ticket.mint; consume_ticket(move t) }
+"""
+    let got = ps_privacy_details(pkgs, [
+        ("pad/src/lib.blood", "pad", pad_src),
+        ("pad/src/sib.blood", "pad", pad_sib),
+        ("pad/src/sub.blood", "pad", pad_sub),
+        ("app/src/main.blood", "app", app_src),
+        ("app/src/spoof.blood", "app", spoof_src),
+    ])?
+    let expected: Vec<(str, str)> = [
+        ("pad.sub.sub_lower", "secret"),
+        ("pad.sub.sub_ticket", "mint"),
+        ("app.bad_upper", "Secret"),
+        ("app.bad_lower", "secret"),
+        ("app.bad_lower_under", "_secret"),
+        ("app.bad_little", "Secret"),
+        ("app.bad_under_little", "Secret"),
+        ("app.bad_caps_lower", "secret"),
+        ("app.bad_gen", "secret"),
+        ("app.bad_gen_explicit", "secret"),
+        ("app.bad_ticket", "mint"),
+        ("app.bad_little_ticket", "Mint"),
+        ("app.bad_dot_lower", "secret"),
+        ("app.bad_dot_ticket", "mint"),
+        ("app.BAD_CONST", "secret"),
+        ("pad.spoof_lower", "secret"),
+        ("pad.spoof_ticket", "mint"),
+    ]
+    let want_raw: Vec<str> = ["${item}=${detail}" for (item, detail) in expected]
+    let want_order = blood.sort_order<str>(want_raw)
+    let want: Vec<str> = [want_raw[i].clone() for i in want_order]
+    let got_text = std.text.join(got, "; ")
+    let want_text = std.text.join(want, "; ")
+    assert got_text == want_text
 }

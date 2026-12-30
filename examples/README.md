@@ -6,7 +6,7 @@ project that checks, tests and builds. Then read these examples, smallest first.
 ## Starter programs
 
 The small single-file starters live with the Blood skill, where
-[`check-examples`](../skills/blood/check-examples) checks them and runs their tests:
+`blood-dev check-examples` checks them and runs their tests:
 
 | Example | What it shows |
 |---|---|
@@ -27,6 +27,7 @@ its own build steps.
 | Folder | What it shows |
 |---|---|
 | [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
+| [`c-host/`](c-host/README.md) | Calling a Blood library from a C program: buffers, callbacks, threads and traps |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`esp_idf/`](esp_idf/README.md) | Text, heap lists, errors and traps in an ESP-IDF app, called from C on ESP32-C3, ESP32-P4 and ESP32-S3 |
 | [`esp32_p4_touch/`](esp32_p4_touch/README.md) | A finger-painting app on an ESP32-P4 board's touch screen |

@@ -173,15 +173,9 @@ priv fn push_esp_wrap_args(mut argv: Vec<str>, target: Target) {
 /// global beside [[CDYLIB_HOST_HOOKS]].
 priv const ESP_TASKS_CONFIG_SYM: str = "blood_tasks_config";
 
-/// Whether `plan` carries ThinLTO or FullLTO bitcode that must be lowered to a native ELF
-/// relocatable object with `ld.lld -r` before archiving (or before GNU `ld -r`).
-priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
-    !(plan.knobs.lto is LtoMode.Off)
-}
-
 /// Arguments to `ld.lld` for lowering LTO bitcode objects in `rsp` into one native PIC ELF
 /// relocatable object at `out`. Passes `-mllvm -relocation-model=pic` because Blood compiles ELF
-/// `.ll` inputs via `-x ir -fPIC` without emitting a `PIC Level` module flag, and `ld.lld -r`
+/// library `.ll` inputs via `-x ir -fPIC` without a `PIC Level` module flag, and `ld.lld -r`
 /// leaves `isPic` false (which would otherwise emit non-PIC `R_X86_64_32`/`32S` and local-exec
 /// `TPOFF32` relocations that fail PIE and shared-library links).
 priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Vec<str> {
@@ -196,16 +190,7 @@ priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Ve
             argv.push("--thinlto-jobs=$capped")
         }
     }
-    let cpu = std.text.trim(plan.lto_cpu)
-    if cpu != "" && !std.text.eq_ignore_ascii_case(cpu, "native") {
-        argv.push("-mllvm")
-        argv.push("-mcpu=$cpu")
-    }
-    let feats = std.text.trim(plan.lto_features)
-    if feats != "" {
-        argv.push("-mllvm")
-        argv.push("-mattr=$feats")
-    }
+    push_staticlib_lto_target_args(mut argv, plan.lto_cpu, plan.lto_features)
     push_esp_wrap_args(mut argv, plan.target)
     argv.push("@$rsp")
     argv.push("-o")
@@ -270,7 +255,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
     let pfx = rt_prefix_effective(plan.rt_prefix)
     // An ESP-IDF image links one namespace, so the runtime's own `pthread_*` and `_exit` stay local.
     let localize = pfx != "" || plan.target.is_esp_idf()
-    let need_lto = elf_staticlib_needs_lto_prelink(plan)
+    let need_lto = staticlib_needs_lto_prelink(plan)
     let lto_ld_opt: Option<str> = Option.None
     let oc_opt: Option<ElfObjcopy> = Option.None
     let ld_opt: Option<ElfPrelinkLd> = Option.None

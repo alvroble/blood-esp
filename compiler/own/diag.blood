@@ -27,6 +27,26 @@ priv fn diag_pres_local(g: blood.cfg.Cfg, local: Option<u32>) -> Option<u32> {
     if id.to_u64() < g.locals.rows.len() { g.locals.rows[id.to_u64()].pres_local } else { Option<u32>.None }
 }
 
+/// Whether `param` is captured by read borrow (`.View`, or defaulted when `capture_modes` is
+/// shorter) in `g.closures.rows[ci]`.
+priv fn diag_is_closure_capture(
+    g: blood.cfg.Cfg,
+    from_closure: Option<u32>,
+    param: u32,
+) -> bool {
+    let .Some(ci) = from_closure else { return false }
+    let idx = ci.to_u64()
+    if idx >= g.closures.rows.len() { return false }
+    let cl = g.closures.rows[idx]
+    let target: blood.LocalId = blood.Ordinal.of(param.to_u64())
+    for k in 0..cl.captures.len() {
+        if cl.captures[k] == target {
+            return k >= cl.capture_modes.len() || cl.capture_modes[k] is .View
+        }
+    }
+    false
+}
+
 /// Resolve the binding expression of raw CFG local `local`, checking `op_g` (the closure body when
 /// `d.from_closure` is set) and falling back to enclosing `g` for captured locals.
 priv fn diag_binding_expr(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool, local: Option<u32>) -> Option<u32> {
@@ -85,7 +105,11 @@ priv fn own_ownership_gap(site: blood.Site, reason: blood.PartialGap, local: Opt
 priv fn diag_why_local(w: Why) -> Option<u32> {
     match w {
         Why.Local { local } => Option.Some(local)
-        Why.Moved { local } | Why.Loan { local } | Why.Escape { local, .. } => local
+        .Moved { local, .. }
+        | .Loan { local, .. }
+        | .Escape { local, .. }
+        | .Overwrite { local, .. }
+        | .ReadOnlyGeneric { local, .. } => local
         _ => Option<u32>.None
     }
 }
@@ -134,11 +158,13 @@ priv fn diag_exit_row(g: blood.cfg.Cfg, d: CheckDiag) -> u64 {
 
 priv fn diag_bound_name(bound: blood.SlotBound) -> str {
     match bound.kind {
-        blood.SlotBoundKind.Portable => "Portable"
-        blood.SlotBoundKind.Shareable => "Shareable"
-        blood.SlotBoundKind.Both => "Portable + Shareable"
-        blood.SlotBoundKind.ServiceShareable => "Shareable service"
-        blood.SlotBoundKind.CallbackShareable => "worker-safe callback"
+        .Portable => "Portable"
+        .Shareable => "Shareable"
+        .Both => "Portable + Shareable"
+        .ServiceShareable => "Shareable service"
+        .ServiceStateless => "stateless Shareable service"
+        .CallbackShareable => "worker-safe callback"
+        .CallbackDetached => "detached zero-capture callback"
     }
 }
 
@@ -188,7 +214,7 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
         blood.Code.CannotMutateImmutableBorrow => if local is .Some(raw_p) {
             if pres_local is .Some(p) {
                 args.push(blood.DiagArg.Num { n: p.to_u64() })
-                if raw_p < g.header.param_count { diag_tag(mut args, "param", p) }
+                if raw_p < g.header.param_count && !(d.why is .ReadOnlyGeneric) { diag_tag(mut args, "param", p) }
             }
         }
         blood.Code.AliasedLoopSource => {
@@ -200,8 +226,15 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
                 Why.ReadParam { param, local: l } => (param, l)
                 _ => (0u32, local)
             }
+            let captured = d.why is .ReadParam
+                && diag_is_closure_capture(g, d.from_closure, param)
             let pres_param = diag_pres_local(g, Option<u32>.Some(param))
-            if pres_param is .Some(pp) {
+            if captured {
+                match pres_param {
+                    .Some(pp) => diag_tag(mut args, "capture", pp)
+                    .None => args.push(.Word { text: "capture" })
+                }
+            } else if pres_param is .Some(pp) {
                 args.push(blood.DiagArg.Num { n: pp.to_u64() })
                 diag_tag(mut args, "param", pp)
             }
@@ -242,9 +275,29 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
         }
         blood.Code.LinearNotConsumed => {
             if pres_local is .Some(value) { args.push(blood.DiagArg.Num { n: value.to_u64() }) }
-            let primary_expr: Option<u32> = match d.site { blood.Site.Expr { id } => Option<u32>.Some(id), _ => Option<u32>.None }
-            if diag_binding_expr(g, op_g, from_closure, local) is .Some(be) && !(primary_expr is .Some(pe) && pe == be) {
-                diag_tag(mut args, "bind_expr", be)
+            if d.why is .Overwrite { field, subplace, mode, .. } {
+                diag_tag(mut args, "overwrite", 1)
+                match mode {
+                    .Direct => ()
+                    .InPlace => diag_tag(mut args, "overwrite_in_place", 1)
+                    .Partial => diag_tag(mut args, "overwrite_partial", 1)
+                }
+                if field is .Some(value) && value != "" {
+                    args.push(.Word("overwritten_field"))
+                    args.push(.Word(value.clone()))
+                } else if subplace {
+                    diag_tag(mut args, "overwrite_part", 1)
+                }
+            } else {
+                let primary_expr: Option<u32> = match d.site {
+                    .Expr { id } => .Some(id)
+                    _ => .None
+                }
+                if diag_binding_expr(g, op_g, from_closure, local) is .Some(be)
+                    && !(primary_expr is .Some(pe) && pe == be)
+                {
+                    diag_tag(mut args, "bind_expr", be)
+                }
             }
         }
         blood.Code.NotCopyable => match d.why {
@@ -260,15 +313,21 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
             args.push(blood.DiagArg.Word { text: "failure types must satisfy `Discard` because unwinding drops them on unhandled paths" })
         }
         blood.Code.TraitImpl => if d.why is Why.Bound { bound } { args = diag_bound_args(bound) }
-        blood.Code.WorkerViolation => if d.why is Why.Worker { violation } {
-            args.push(blood.DiagArg.Word { text: violation.name() })
+        .WorkerViolation => if d.why is .Worker { violation, capture } {
+            args.push(.Word(violation.name()))
             match violation {
-                blood.WorkerViolation.LayerState { field } => args.push(blood.DiagArg.Word { text: field.clone() })
-                blood.WorkerViolation.UnsharedExtern { origin } => {
-                    args.push(blood.DiagArg.Num { n: origin.a })
-                    args.push(blood.DiagArg.Num { n: origin.b })
+                .LayerState { field } | .DetachedLayerState { field } =>
+                    args.push(.Word(field.clone()))
+                .UnsharedExtern { origin } => {
+                    args.push(.Num(origin.a))
+                    args.push(.Num(origin.b))
                 }
-                _ => ()
+                .CaptureNotPortable | .LinearCapture => if capture is .Some(cap) {
+                    args.push(.Num(cap.pres_local.to_u64()))
+                    args.push(.Ty(cap.ty.clone()))
+                    args.push(.Conv(cap.mode))
+                }
+                .DetachedCapture | .DetachedService => ()
             }
         }
         _ => ()
@@ -287,10 +346,97 @@ priv fn render_diag(g: blood.cfg.Cfg, d: CheckDiag) -> blood.Diag {
     }
 }
 
+/// Look only at type parameters reachable from the `mut` formal, in the callee's own
+/// signature. A bound on another argument says nothing about what this one may hold.
+priv fn diag_open_formal(env: blood.Sigs, row: u32, ty: blood.TyId) -> bool {
+    let sig = env.sig_view(row.to_u64())
+    for node in blood.detach_ty(sig.types, ty).types.nodes {
+        let blood.TyNode.Param { index } = node else { continue }
+        if index.to_u64() >= sig.generics.len() { continue }
+        let bounded = for bound in sig.generics[index.to_u64()].bounds {
+            let target = blood.row_from(env, row, bound.target) ?? continue
+            if blood.storable_trait_sig(env.sig_view(target.to_u64())) { break true }
+        } else { false }
+        if !bounded { return true }
+    }
+    false
+}
+
+/// A generic `mut` formal can keep a sibling argument even when the caller instantiates
+/// it with an owned type. Look at the formal that received the loan, not unrelated generics.
+priv fn diag_generic_borrow(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, d: CheckDiag, mut args: Vec<blood.DiagArg>) {
+    if d.code is blood.Code.CannotMutateImmutableBorrow {
+        // Closures share the enclosing body's rigid type parameters; check `std.Storable` against
+        // the root body's evidence so a closure diagnostic stays accurate too.
+        if d.why is Why.ReadOnlyGeneric { param, .. }
+            && !type_param_storable(g.types, env, g.evidence, param)
+        {
+            diag_tag(mut args, "storable_param", param)
+        }
+        return
+    }
+    if d.from_closure is .Some { return }
+    if !(d.code is blood.Code.LiveView) { return }
+    let Why.Loan { view_holder: .Some(holder), borrow_op: .Some(op), .. } = d.why else { return }
+    if blood.Ordinal.index(op) >= g.ops.rows.len() || holder.to_u64() >= g.locals.rows.len() { return }
+    // A different field of the same root could be holding a real view.
+    if sg_may_borrow(domains, g.locals.rows[holder.to_u64()].ty) { return }
+    let blood.cfg.Op.Call { callee, args: actuals, conventions, .. } = g.ops.rows[blood.Ordinal.index(op)] else { return }
+    let blood.Callee.Slot { slot } = callee else { return }
+    for i in 0..actuals.len() {
+        if i >= conventions.len() || conventions[i] != blood.Binder.Mut { continue }
+        let .Some(root) = check_arg_root_local(g, actuals[i]) else { continue }
+        if blood.Ordinal.index(root) != holder.to_u64() || sg_may_borrow(domains, sg_arg_ty(g, actuals[i])) { continue }
+        let .Some(SgFormal.Row { row, ty }) = sg_callee_formal(g, env, callee, i) else { continue }
+        if diag_open_formal(env, row, ty) {
+            args.push(blood.DiagArg.Def { slot: blood.SlotPath { slots: [slot] } })
+            return
+        }
+    }
+}
+
+/// Tag a `LiveView` whose holder is a slice (`[T]` or `view [T]`) so the renderer advises
+/// `.to_vec()` when `T` can be retained as an independent owned copy (`1`), or finishing the view
+/// alone (`2`), instead of `.clone()` (a no-op on slices). Matches `live_view_clause` precedence
+/// (named `lender` selects `local` before `view_holder`) and requires a named `local` so
+/// `diag_detail_tail` never prints the raw tag when `access_causal_clause` returns `.None`.
+priv fn diag_slice_loan(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    d: CheckDiag,
+    mut args: Vec<blood.DiagArg>,
+) {
+    if !(d.code is .LiveView) { return }
+    let .Loan { local, lender, view_holder, .. } = d.why else { return }
+    let .Some(loc) = local else { return }
+    if diag_pres_local(g, local) is .None { return }
+    let target = if diag_pres_local(g, lender) is .Some {
+        loc
+    } else if view_holder is .Some(vh) {
+        vh
+    } else if lender is .Some {
+        loc
+    } else {
+        return
+    }
+    if target.to_u64() >= g.locals.rows.len() { return }
+    let inner = blood.ty_strip_view(g.types, g.locals.rows[target.to_u64()].ty)
+    let .Some(.Slice { elem }) = g.type_node(inner) else { return }
+    let ei = blood.Ordinal.index(elem)
+    if ei >= domains.type_own.len() { return }
+    let kind: u32 = if own_can_retain_copy(domains.type_own[ei]) { 1 } else { 2 }
+    diag_tag(mut args, "slice_view", kind)
+}
+
 /// A judged body's rejections, rendered: crossing's, then its rules'. A job that may not cross
 /// to another thread is refused for that first; what it does once there is moot.
-priv fn own_judged_diags(g: blood.cfg.Cfg, rules: Vec<CheckDiag>, crossing: Vec<CheckDiag>) -> Vec<blood.Diag> {
+priv fn own_judged_diags(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, rules: Vec<CheckDiag>, crossing: Vec<CheckDiag>) -> Vec<blood.Diag> {
     let out = [render_diag(g, d) for d in crossing]
-    for d in rules { out.push(render_diag(g, d)) }
+    for d in rules {
+        let diag = render_diag(g, d)
+        diag_generic_borrow(g, env, domains, d, mut diag.args)
+        diag_slice_loan(g, domains, d, mut diag.args)
+        out.push(move diag)
+    }
     out
 }

@@ -1,4 +1,4 @@
-/// Regressions for the direct-Cfg checker (Wave 4.1+4.2): evaluation order,
+/// Regressions for the direct-Cfg checker: evaluation order,
 /// pending calls, placeholder types, guarded patterns, block literals in defers and loops, and
 /// the contract and expansion gaps. Each runs a small program from load to the eval VM.
 namespace blood.check;
@@ -329,20 +329,12 @@ fn entry() -> u64 { let grid: [[u64; 2]; 2] = [[1u64, 2u64], [3u64, 4u64]]; let 
     assert cp4(src, 4507) == "ok 11"
 }
 
-/// The runtime an owned `str` needs to be dropped and copied, as no-ops: the VM owns the bytes.
-pub const CP5_STR_STD: str = """
-namespace std.rt;
-fn buf_flush() {}
-fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }
-fn str_free_val(data: u64, cap: u64) {}
-"""
-
 /// A callee that consumes an owned string.
 pub const CP5_TAKE: str = """
 fn take(move s: str) -> u64 { s.len }
 """
 
-priv fn cp5_owned(source: str, seed: u64) -> str { cp4_std(CP5_STR_STD, "$CP5_TAKE$source", seed) }
+priv fn cp5_owned(source: str, seed: u64) -> str { cp4_std(FX_STD_RT, "$CP5_TAKE$source", seed) }
 
 test "CP5 P0-6 a guarded struct arm moves its owned field only once the guard holds" {
     let src = """
@@ -519,14 +511,17 @@ fn entry() -> u64 {
 
 /// The closure's own graph writes no `from`, so a call of the definition itself made inside a
 /// closure read no ceiling and passed it anything. Ownership now holds it to `rec`'s; the
-/// shape is accepted there and refused only later, at linking (`LinkStop.BadCallback`).
+/// valid shape is accepted there, links through the lifted parent slot, and runs.
 test "reaudit P0-1 a self-recursive call inside a closure is held to the from its own header writes" {
     let pre = "struct Bag { n: u64 }\nstruct Holder { v: view u64 }\nfn go(f: |view u64| -> Holder, y: view u64) -> Holder { f(y) }\n"
     // Read the scalar here: returning h.v directly would return a view of entry's local.
     let entry = "fn entry() -> u64 { let a: u64 = 3u64; let c = Bag { n: 0u64 }; let h = rec(|mut k: Bag, move v: Holder| -> Holder { v }, |mut k: Bag, move v: Holder| -> Holder { v }, mut c, Holder { v: a }, a, 1u64); h.v + 0u64 }\n"
     let head = "${pre}${entry}fn rec(f: |mut Bag, move Holder| -> Holder from { x }, evil: |mut Bag, move Holder| -> Holder, mut c: Bag, move x: Holder, y: view u64, n: u64) -> Holder { if n == 0u64 { return f(mut c, move x) }; "
     assert cp4("${head}go(|w: view u64| -> Holder { let b = Bag { n: 1u64 }; rec(evil, evil, mut b, Holder { v: w }, w, 0u64) }, y) }", 4921) == "rejected view_escapes in cp4.rec"
-    assert cp4("${head}go(|w: view u64| -> Holder { let b = Bag { n: 1u64 }; rec(|mut k: Bag, move v: Holder| -> Holder { v }, evil, mut b, Holder { v: w }, w, 0u64) }, y) }", 4922) == "unsupported link: bad_callback rule 0 in cp4.rec"
+    let ok_cb = "|mut k: Bag, move v: Holder| -> Holder { v }"
+    let ok_call = "rec(${ok_cb}, evil, mut b, Holder { v: w }, w, 0u64)"
+    let ok_body = "go(|w: view u64| -> Holder { let b = Bag { n: 1u64 }; ${ok_call} }, y) }"
+    assert cp4("${head}${ok_body}", 4922) == "ok 3"
     // Outside a closure, as before: its own ceiled parameter passes, an open one does not.
     assert cp4("${head}rec(f, evil, mut c, move x, y, 0u64) }", 4923) == "ok 3"
     assert cp4("${head}rec(evil, evil, mut c, move x, y, 0u64) }", 4924) == "rejected view_escapes in cp4.rec"
@@ -943,7 +938,7 @@ test "cp4 arena: a write through a copy beside an unread sibling is a live view"
     assert s4.starts_with("rejected live_view")
 }
 
-/// Wave 2 (#149, #150): a call expansion splices a callee's body in beside its caller, so the
+/// A call expansion splices a callee's body in beside its caller, so the
 /// frame that held the caller's arguments and a block literal's captures apart is gone. These pin
 /// the frame's exclusivity (CallAliases/AliasedCallArguments) and the block's own control flow.
 pub const CP4_KEEP: str = "@inline fn keep_some(mut xs: [u64], keep: |u64| -> bool) -> u64 {\n    let n = xs.len\n    let k = 0u64\n    for i in 0..n { if keep(xs[i]) { xs[k] = xs[i]; k = k + 1u64 } }\n    k\n}"

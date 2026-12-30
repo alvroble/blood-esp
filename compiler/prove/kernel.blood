@@ -1,4 +1,4 @@
-/// Shared, IR-agnostic proof kernel (prove-zerorc-v2): integer/float spans, difference edges,
+/// Shared, IR-agnostic proof kernel (prove-zerorc-v2): integer spans, difference edges,
 /// scaled bounds, boolean formula arena, and flow facts. Knows neither CFG nor BIR.
 namespace blood.prove;
 
@@ -52,13 +52,11 @@ pub fn sort_rpo(xs: Vec<u64>, rank: buf<u32>) -> Vec<u64> {
     [r.block for r in out]
 }
 
-/// Closed interval per numeric family; `lo <= hi` in all four arms.
+/// Closed interval per integer family; `lo <= hi` in both arms.
 @derive(Eq, Copy)
 pub enum Span {
     Unsigned { bits: u8, lo: u64, hi: u64 }
     Signed { bits: u8, lo: i64, hi: i64 }
-    Float32 { lo: f32, hi: f32, nan: bool }
-    Float64 { lo: f64, hi: f64, nan: bool }
 }
 
 /// Whether an inequality bound is strict (`<`) or inclusive (`<=`).
@@ -184,6 +182,65 @@ pub fn uspan_div_rem(op: UnsignedDivOp, a: UnsignedSpan, b: UnsignedSpan, policy
             } else { Option<UnsignedSpan>.None }
     }
 }
+
+/// Signed interval arithmetic operator shared by CFG range folding and BIR transfer.
+@derive(Eq, Copy)
+pub enum SignedArithOp { Add, Sub, Mul, Div, Rem }
+
+priv fn i64_minmax4(c0: i64, c1: i64, c2: i64, c3: i64) -> (i64, i64) {
+    let lo = if c0 < c1 { c0 } else { c1 }
+    let lo = if c2 < lo { c2 } else { lo }
+    let lo = if c3 < lo { c3 } else { lo }
+    let hi = if c0 > c1 { c0 } else { c1 }
+    let hi = if c2 > hi { c2 } else { hi }
+    let hi = if c3 > hi { c3 } else { hi }
+    (lo, hi)
+}
+
+/// `|d| - 1` for nonzero `d`, avoiding overflow when `d == i64.MIN`.
+priv fn i64_abs_minus_one(d: i64) -> i64 {
+    if d < 0 { -(d + 1) } else { d - 1 }
+}
+
+/// Strict (no-overflow) signed interval arithmetic in `bits`-bit two's complement (`1..=64`).
+/// Rejects out-of-range or inverted operands, overflow, zero-containing divisors, and `MIN / -1`
+/// or `MIN % -1` so the result stays valid even under `@overflow(wrap)`.
+pub fn sspan_arith(
+    op: SignedArithOp,
+    bits: u8,
+    a: (i64, i64),
+    b: (i64, i64),
+) -> Option<(i64, i64)> {
+    let (al, ah) = a
+    let (bl, bh) = b
+    if bits == 0u8 || bits > 64u8 || al > ah || bl > bh { return .None }
+    let min = signed_min(bits)
+    let max = signed_max(bits)
+    if al < min || ah > max || bl < min || bh > max { return .None }
+    match op {
+        .Add => signed_add_span(bits, al, ah, bl, bh)
+        .Sub => signed_sub_span(bits, al, ah, bl, bh)
+        .Mul => signed_mul_span(bits, al, ah, bl, bh)
+        .Div => {
+            if (bl <= 0 && bh >= 0) || (al == min && bh == -1) { return .None }
+            .Some(i64_minmax4(al / bl, al / bh, ah / bl, ah / bh))
+        }
+        .Rem => {
+            if (bl <= 0 && bh >= 0) || (al == min && bh == -1) { return .None }
+            if al == ah && bl == bh {
+                let r = al % bl
+                .Some((r, r))
+            } else {
+                let ml = i64_abs_minus_one(bl)
+                let mh = i64_abs_minus_one(bh)
+                let cap = if ml > mh { ml } else { mh }
+                let rlo = if al >= 0 { 0 } else if al > -cap { al } else { -cap }
+                let rhi = if ah <= 0 { 0 } else if ah < cap { ah } else { cap }
+                .Some((rlo, rhi))
+            }
+        }
+    }
+}
 priv fn sat_add_i(a: i64, b: i64) -> i64 { let s = a.wrapping_add(b); if b >= 0 && s < a { std.i64.MAX } else if b < 0 && s > a { std.i64.MIN } else { s } }
 priv fn sub_wraps(a: i64, b: i64, out: i64) -> bool { (a >= 0) != (b >= 0) && (a >= 0) != (out >= 0) }
 pub fn add_i64(a: i64, b: i64) -> Option<i64> { let s = a.wrapping_add(b); if (a >= 0) == (b >= 0) && (s >= 0) != (a >= 0) { Option<i64>.None } else { Option<i64>.Some(s) } }
@@ -247,7 +304,6 @@ priv fn shift_span(s: Span, off: i64) -> Span {
     match s {
         Span.Unsigned { bits, lo, hi } => Span.Unsigned { bits, lo: shift_u(lo, off, bits), hi: shift_u(hi, off, bits) }
         Span.Signed { bits, lo, hi } => Span.Signed { bits, lo: shift_i(lo, off, bits), hi: shift_i(hi, off, bits) }
-        Span.Float32 | Span.Float64 => s
     }
 }
 
@@ -266,14 +322,13 @@ priv fn move_wraps(s: Span, off: i64) -> bool {
             else if off == std.i64.MIN { bits < 64 || lo < 0 }
             else { lo < signed_min(bits) - off }
         }
-        Span.Float32 | Span.Float64 => false
     }
 }
 
-/// Non-wrapping shift: returns None when `s + off` leaves `s`'s width or `s` is a float with `off != 0`.
+/// Non-wrapping shift: returns None when `s + off` leaves `s`'s width.
 pub fn shift_span_exact(s: Span, off: i64) -> Option<Span> {
     if off == 0 { return Option<Span>.Some(s) }
-    if s is Span.Float32 | Span.Float64 || move_wraps(s, off) { Option<Span>.None } else { Option<Span>.Some(shift_span(s, off)) }
+    if move_wraps(s, off) { .None } else { .Some(shift_span(s, off)) }
 }
 
 /// Non-wrapping positive scale: returns None when `scale * s` leaves `s`'s width.
@@ -294,7 +349,6 @@ pub fn scale_span_exact(s: Span, scale: i64) -> Option<Span> {
                 (_, _) => Option<Span>.None
             }
         }
-        Span.Float32 | Span.Float64 => Option<Span>.None
     }
 }
 
@@ -303,7 +357,6 @@ pub fn span_point(span: Span) -> Option<i64> {
     match span {
         Span.Unsigned { bits: _, lo, hi } => if lo == hi && lo <= std.i64.MAX.to_u64() { Option<i64>.Some(std.u64.to_i64(lo)) } else { Option<i64>.None }
         Span.Signed { bits: _, lo, hi } => if lo == hi { Option<i64>.Some(lo) } else { Option<i64>.None }
-        Span.Float32 | Span.Float64 => Option<i64>.None
     }
 }
 
@@ -320,7 +373,6 @@ pub fn reflect_span(c: i64, s: Span) -> Option<Span> {
                 Option<Span>.None
             } else { Option<Span>.Some(Span.Signed { bits, lo: lo_out, hi: hi_out }) }
         }
-        Span.Float32 | Span.Float64 => Option<Span>.None
     }
 }
 
@@ -330,8 +382,7 @@ pub fn reflect_span(c: i64, s: Span) -> Option<Span> {
 /// candidate width and the two endpoints. A merge whose arms spell different widths therefore keeps
 /// a bounded counter instead of throwing it away.
 /// A sign is not a width: `Unsigned` and `Signed` hold different ranges at the same bit count, so
-/// they stay unjoined rather than guessed. Floats reach here through no integer join and keep their
-/// own `None`.
+/// they stay unjoined rather than guessed.
 pub fn join_span(a: Span, b: Span) -> Option<Span> {
     match (a, b) {
         (Span.Unsigned { bits, lo, hi }, Span.Unsigned { bits: wide, lo: low, hi: top }) => {
@@ -375,11 +426,13 @@ pub struct SubRel { dst: u32, lhs: Aff, rhs: Aff }
 
 priv const I64_BIAS: u64 = 1u64 << 63
 
+/// Encode a signed 64-bit integer as an order-preserving unsigned rank.
 @inline
-priv fn bias_i64(x: i64) -> u64 { x.to_u64() ^ I64_BIAS }
+pub fn bias_i64(x: i64) -> u64 { x.to_u64() ^ I64_BIAS }
 
+/// Decode an order-preserving unsigned rank back to its signed 64-bit integer.
 @inline
-priv fn unbias_i64(x: u64) -> i64 { (x ^ I64_BIAS).to_i64() }
+pub fn unbias_i64(x: u64) -> i64 { (x ^ I64_BIAS).to_i64() }
 
 /// Exact `off_b - off_a - strict` over integers, covering `[-2^64, 2^64 - 1]`.
 @derive(Copy)
@@ -702,17 +755,29 @@ priv fn check_add_nowrap(bits: u8, signed: bool, la: Span, ra: Span) -> WrapVerd
             (_, _) => WrapVerdict.Unshown
         }
     } else {
-        let min = signed_min(bits)
-        let max = signed_max(bits)
         match (la, ra) {
-            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
-                match (add_i64(ll, rl), add_i64(lh, rh)) {
-                    (.Some(lo_s), .Some(hi_s)) => if lo_s >= min && hi_s <= max { WrapVerdict.Holds } else { WrapVerdict.Unshown }
-                    (_, _) => WrapVerdict.Unshown
-                }
-            }
+            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits =>
+                if signed_add_span(bits, ll, lh, rl, rh) is .Some { WrapVerdict.Holds } else { WrapVerdict.Unshown }
             (_, _) => WrapVerdict.Unshown
         }
+    }
+}
+
+/// Exact signed interval sum `[ll, lh] + [rl, rh]` in `bits`-bit two's complement, or `None` on overflow.
+priv fn signed_add_span(bits: u8, ll: i64, lh: i64, rl: i64, rh: i64) -> Option<(i64, i64)> {
+    if ll > lh || rl > rh { return .None }
+    match (add_i64(ll, rl), add_i64(lh, rh)) {
+        (.Some(lo), .Some(hi)) if lo >= signed_min(bits) && hi <= signed_max(bits) => .Some((lo, hi))
+        _ => .None
+    }
+}
+
+/// Exact signed interval difference `[ll, lh] - [rl, rh]` in `bits`-bit two's complement, or `None` on overflow.
+priv fn signed_sub_span(bits: u8, ll: i64, lh: i64, rl: i64, rh: i64) -> Option<(i64, i64)> {
+    if ll > lh || rl > rh { return .None }
+    match (sub_i64(ll, rh), sub_i64(lh, rl)) {
+        (.Some(lo), .Some(hi)) if lo >= signed_min(bits) && hi <= signed_max(bits) => .Some((lo, hi))
+        _ => .None
     }
 }
 
@@ -727,15 +792,9 @@ priv fn check_sub_nowrap(bits: u8, signed: bool, la: Span, ra: Span, rhs_le_lhs:
             (_, _) => WrapVerdict.Unshown
         }
     } else {
-        let min = signed_min(bits)
-        let max = signed_max(bits)
         match (la, ra) {
-            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
-                match (sub_i64(ll, rh), sub_i64(lh, rl)) {
-                    (.Some(lo_d), .Some(hi_d)) => if lo_d >= min && hi_d <= max { WrapVerdict.Holds } else { WrapVerdict.Unshown }
-                    (_, _) => WrapVerdict.Unshown
-                }
-            }
+            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits =>
+                if signed_sub_span(bits, ll, lh, rl, rh) is .Some { WrapVerdict.Holds } else { WrapVerdict.Unshown }
             (_, _) => WrapVerdict.Unshown
         }
     }
@@ -792,10 +851,10 @@ pub struct DiffScratch {
     spfa_q: buf<u32> = std.buf.new<u32>()
     spfa_in: compiler.StampBuf = compiler.StampBuf.new()
     spfa_len: buf<u32> = std.buf.new<u32>()
-    shadow_verify: bool = false
-    shadow_trace: bool = false
-    priv shadow_in_walk: bool = false
     priv sssp_overflow_free: bool = false
+    priv sssp_adj_ver: u64 = 0u64
+    priv sssp_adj_n: u64 = 0u64
+    priv sssp_adj_mark: u32 = 0u32
     join_wslots: Vec<u64> = []
     join_worig: Vec<u64> = []
     sssp: Vec<SsspRow> = []
@@ -805,5 +864,4 @@ pub struct DiffScratch {
     sssp_min_n: u64 = 0u64
     sssp_ver: u64 = 0u64
     sssp_tick: u64 = 0u64
-    priv shadow: Vec<ShadowState> = []
 }

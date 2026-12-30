@@ -29,10 +29,6 @@ priv fn sht_server_p256(move suites: Vec<CipherSuite>, move groups: Vec<Group>) 
     })?
 }
 
-priv fn sht_client_p256() -> TlsHandshake {
-    TlsHandshake.client(hs_plain_cfg([SHT_P256_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
-}
-
 priv fn sht_client() -> TlsHandshake {
     TlsHandshake.client(hs_plain_cfg([SHT_ROOT]), hex32(SHT_CLIENT_SEED), sht_now())
 }
@@ -52,7 +48,11 @@ priv fn sht_drive(move first: ServerHandshake, client: [u8], chunk: u64, mut rx:
     }
 }
 
-priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+priv fn sht_exchange_with(
+    chunk: u64, move suites: Vec<CipherSuite>, move groups: Vec<Group>,
+    want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8,
+    move offer: Vec<Group> = [],
+) needs { std.test.Asserts } fails { Error, ServerConfigError } {
     let listener: TlsServer = if identity == 1 { sht_server_p256(move suites, move groups)? } else { sht_server_with(move suites, move groups)? }
     let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
     listener.close()
@@ -61,8 +61,11 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
     let tx_c = std.bytes.Bytes.new()
     let tx_s = std.bytes.Bytes.new()
 
+    let client_cfg: ClientConfig = if identity == 1 { hs_plain_cfg([SHT_P256_ROOT]) } else { hs_plain_cfg([SHT_ROOT]) }
+    client_cfg.groups = offer
+    let initial_group = client_groups(client_cfg.groups)[0]
     let client_progress_first: Progress = try {
-        (if identity == 1 { sht_client_p256() } else { sht_client() }).step(mut rx_c, mut tx_c)?
+        TlsHandshake.client(client_cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
     } catch {
         err => {
             let _ = server_first.abort()
@@ -102,9 +105,11 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
             fail err
         }
     }
+    let retried = false
     let client: Session = match client_progress {
-        Progress.Established { session, .. } => session
-        Progress.NeedMore { hs: client_retry } => {
+        .Established { session, .. } => session
+        .NeedMore { hs: client_retry } => {
+            retried = true
             // One HRR means one more server flight before client Finished (RFC 8446 §4.1.4).
             tx_s.clear()
             let retry_progress: ServerProgress = try {
@@ -142,6 +147,7 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
             }
         }
     }
+    assert retried == (want_group != initial_group)
     let server_progress_final: ServerProgress = try {
         sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
     } catch {
@@ -221,12 +227,21 @@ test "an in-repo P-256 handshake uses HRR and ECDSA" {
     sht_exchange_with(100000, [CipherSuite.Aes128GcmSha256], [Group.Secp256r1], CipherSuite.Aes128GcmSha256, Group.Secp256r1, false, 1)?
 }
 
-test "all suites and groups complete; P-256 uses one HRR" {
+test "all suites and groups complete; P-256 and P-384 use one HRR" {
     for suite in SUITES {
         for group in GROUPS {
-            sht_exchange_with(100000, [suite], [group], suite, group, false, 0)?
+            let offer: Vec<Group> = [.X25519, .Secp256r1, .Secp384r1]
+            sht_exchange_with(100000, [suite], [group], suite, group, false, 0, move offer)?
         }
     }
+}
+
+test "a default server accepts a P-384-only client without HRR" {
+    sht_exchange_with(100000, [], [], .Aes128GcmSha256, .Secp384r1, false, 0, [.Secp384r1])?
+}
+
+test "a client configured for P-384 first completes without HRR" {
+    sht_exchange_with(100000, [], [.Secp384r1], .Aes128GcmSha256, .Secp384r1, false, 0, [.Secp384r1, .X25519])?
 }
 
 test "the server flight replays byte for byte from the same seed" {
@@ -306,8 +321,8 @@ test "ClientHello accepts TLS 1.3 X25519 and Ed25519" {
 }
 
 test "ClientHello rejects an unsupported version suite and compression" {
-    // RFC 8446 §4.2.1: ignore legacy_version when supported_versions offers TLS 1.3 (0x0304).
-    for pair in [(3u8, 2u8), (3u8, 4u8), (4u8, 0u8)] {
+    // RFC 8446 §4.2.1: ignore legacy_version above 0x0300 when supported_versions offers TLS 1.3 (0x0304).
+    for pair in [(3u8, 1u8), (3u8, 2u8), (3u8, 3u8), (3u8, 4u8), (4u8, 0u8)] {
         let hello: Vec<u8> = sht_hello()
         hello[4] = pair.0
         hello[5] = pair.1
@@ -334,6 +349,65 @@ test "ClientHello rejects an unsupported version suite and compression" {
     let compression: Vec<u8> = sht_hello()
     compression[80] = 1
     assert sht_parse(compression.view_of()) == ShtParse.Rejected { rule: Rule.IllegalParameter }
+}
+
+test "ClientHello rejects legacy_version 0x0300 or lower with fatal protocol_version alert" {
+    let listener: TlsServer = sht_server()?
+    for pair in [(0u8, 0u8), (0u8, 1u8), (0u8, 2u8), (1u8, 0u8), (1u8, 2u8), (1u8, 3u8), (2u8, 0u8), (2u8, 0xffu8), (3u8, 0u8)] {
+        let hello: Vec<u8> = sht_hello()
+        hello[4] = pair.0
+        hello[5] = pair.1
+        assert sht_parse(hello.view_of()) == .Rejected { rule: .VersionDowngrade }
+
+        let rx = std.bytes.Bytes.new()
+        push_plain_record(.Handshake, HS_FIRST_RECORD_VERSION, hello.view_of(), mut rx)
+        let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+        let tx = std.bytes.Bytes.new()
+        match (try hs.step(mut rx, mut tx)) {
+            .Ok(.NeedMore { hs: next }) => {
+                let _ = next.abort()
+                assert false
+            }
+            .Ok(.Established { session, .. }) => {
+                session.abort()
+                assert false
+            }
+            .Err(error) => {
+                assert error == .Protocol { rule: .VersionDowngrade, at: .ClientHello }
+                assert error.alert() == .Some(.ProtocolVersion)
+                // Unprotected fatal (0x02) protocol_version (70 = 0x46) alert record.
+                assert holds_hex(tx, "15030300020246")
+            }
+        }
+    }
+    listener.close()
+
+    // Rejected before extension validation and the TLS 1.3 null-only compression check.
+    let non_null_comp: Vec<u8> = sht_hello_with([1, 0], [0, 7, 0, 0x2b, 0, 3, 2, 3, 4])
+    non_null_comp[4] = 3
+    non_null_comp[5] = 0
+    assert sht_parse(non_null_comp.view_of()) == .Rejected { rule: .VersionDowngrade }
+
+    let with_cookie: Vec<u8> = sht_append_ext(sht_hello(), hs_ext_code(.Cookie), [0, 1, 0])
+    with_cookie[4] = 3
+    with_cookie[5] = 0
+    assert sht_parse(with_cookie.view_of()) == .Rejected { rule: .VersionDowngrade }
+
+    let extless: Vec<u8> = sht_hello_with([0], [])
+    extless[4] = 3
+    extless[5] = 0
+    assert sht_parse(extless.view_of()) == .Rejected { rule: .VersionDowngrade }
+
+    // Outer framing errors still report decode_error before legacy_version is judged.
+    assert sht_parse([HS_CLIENT_HELLO, 0, 0, 2, 3, 0]) == .Rejected { rule: .Decode }
+    let trunc_exts: Vec<u8> = sht_hello_with([0], [0])
+    trunc_exts[4] = 3
+    trunc_exts[5] = 0
+    assert sht_parse(trunc_exts.view_of()) == .Rejected { rule: .Decode }
+    let trailing: Vec<u8> = sht_hello_with([0], [0, 0, 0])
+    trailing[4] = 3
+    trailing[5] = 0
+    assert sht_parse(trailing.view_of()) == .Rejected { rule: .Decode }
 }
 
 test "ClientHello ignores an unknown extension but rejects every duplicate" {
@@ -853,15 +927,15 @@ test "low-order X25519 and invalid P-256 shares get illegal_parameter" {
     let error: Error = sht_share_outcome([Group.X25519], move low)?
     assert error == Error.Protocol { rule: Rule.BadKeyShare, at: Phase.ClientHello }
 
-    let hello = std.bytes.Bytes.new()
     let plan = HelloPlan { cfg: hs_config(hs_plain_cfg([SHT_ROOT])), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }
-    client_hello(plan, Group.Secp256r1, [], mut hello)
-    hs_end_plan(move plan)
-    let share_at: u64 = sht_locate(hello.view_of(), [0, 0x17, 0, 0x41]) ?? 0
+    let st = hello_state(move plan, .Secp256r1)
+    client_hello(mut st, [])
+    let share_at: u64 = sht_locate(st.transcript.view_of(), [0, 0x17, 0, 0x41]) ?? 0
     assert share_at > 0
-    hello.set(share_at + 4, 0)
+    st.transcript.set(share_at + 4, 0)
     let record = std.bytes.Bytes.new()
-    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, hello.view_of(), mut record)
+    push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, st.transcript.view_of(), mut record)
+    let _ = hs_end_sent(move st)
     let invalid: Error = sht_share_outcome([Group.Secp256r1], record.into_vec())?
     assert invalid == Error.Protocol { rule: Rule.BadKeyShare, at: Phase.ClientHello }
 
@@ -1345,6 +1419,10 @@ test "srv_identity_name enforces the 253-byte DNS name limit on plain and wildca
     assert !srv_identity_name(w254)
     assert srv_identity_name(p253)
     assert !srv_identity_name(p254)
+    assert !srv_identity_name("127.0x.0x.0x1")
+    assert srv_identity_name("www.0x.0x1")
+    assert srv_identity_name("*.0x.0x1")
+    assert !srv_identity_name("*.foo.123")
 }
 
 test "hs_seen_record detects duplicates before, at, and after 32-entry bitmap promotion" {

@@ -71,7 +71,7 @@ priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode
     loop (k: u64 = 0u64) {
         if k >= options.trials { break () }
         if mode is SweepMode.FirstFailure && reports.len() > 0u64 { break () }
-        let trial_seed: u64 = options.seed.wrapping_add(k)
+        let trial_seed: u64 = derive_trial_seed(options.seed, k)
         let tr: Trial = trial_fresh(trial_seed, options.max_steps)
         let chk: Check = Judge.run(judge, mut tr)
         match trial_finish(mut tr, suite, chk) {
@@ -103,7 +103,7 @@ priv fn sweep_in<J: Judge>(suite: str, options: CampaignOptions, mode: SweepMode
                         WitnessOrigin.Trial {
                             attempt: k,
                             trial_seed,
-                            campaign_seed: options.seed,
+                            campaign_seed: .Some(options.seed),
                             rejected_before,
                             draws: found.draws,
                             token,
@@ -267,14 +267,20 @@ priv fn resolve_check_hit(suite: str, move chk: Check, rt: ReachTracker) -> Opti
 }
 
 /// Runs a closure-based simulation campaign with an explicit `mut ReachTracker`:
-/// - Each trial runs with a fresh `std.Tape` (seeded deterministically from `options.seed + k`) and a
-///   fresh per-trial `ReachTracker`.
+/// - Each trial runs with a fresh `std.Tape` (seeded deterministically via SplitMix64 from
+///   `options.seed` and attempt `k`) and a fresh per-trial `ReachTracker`, and calls
+///   `std.tasks.fiber_seed(trial_seed)` before `body` (and before each shrink replay). That is a
+///   no-op natively and during `const` evaluation; under the BIR VM it resets the fiber scheduler
+///   RNG without consuming a tape draw or rewinding `std.tasks.fiber_now()`, and an explicit
+///   `fiber_seed` inside `body` overrides it.
 /// - Any `Check.Fail` or immediate reachability breach (`always` false, `always_or_unreachable`
 ///   false, `unreachable` hit) stops the campaign and ShortLex-shrinks the failing `std.Tape` into
 ///   a minimal `bt1_` token (verified under `StrictReplay`).
 /// - Non-rejected passing trials merge their reachability hits and watermarks into `reach`.
-/// - After all trials finish, `reach.check_all()` enforces campaign-end contracts (`always`
-///   evaluated at least once, `sometimes` true at least once, `reachable` hit at least once).
+/// - After all trials finish, if every trial was rejected (`ran == 0`), returns
+///   `Proof.Unknown { reason: .AllRejected, .. }` before checking `reach`; otherwise
+///   `reach.check_all()` enforces campaign-end contracts (`always` evaluated at least once,
+///   `sometimes` true at least once, `reachable` hit at least once).
 /// - A non-empty `options.name` overrides `name`; if both are empty, the suite defaults to `"campaign"`.
 pub fn simulate_with(
     name: str,
@@ -289,9 +295,10 @@ pub fn simulate_with(
     let ran: u64 = 0u64
     let rejected: u64 = 0u64
     for k: u64 in 0..options.trials {
-        let trial_seed: u64 = options.seed.wrapping_add(k)
+        let trial_seed: u64 = derive_trial_seed(options.seed, k)
         let t: std.Tape = std.tape.fresh(trial_seed)
         let trial_rt: ReachTracker = ReachTracker.new()
+        std.tasks.fiber_seed(trial_seed)
         let chk: Check = body(mut t, mut trial_rt)
         if t.rejected || chk is Check.Reject {
             rejected = rejected + 1u64
@@ -302,7 +309,7 @@ pub fn simulate_with(
             reach.merge(trial_rt)
             let raw_draws: Vec<u64> = tape_used_draws(t)
             let draws_before: u64 = raw_draws.len()
-            let res: ShrinkOut = shrink_tape_fn(suite, hit_id, options.shrink_replays, raw_draws, body)
+            let res: ShrinkOut = shrink_tape_fn(suite, hit_id, trial_seed, options.shrink_replays, raw_draws, body)
             let shrunk = res.shrunk
             let final_detail: str = if res.has_hit { res.detail } else { hit_detail }
             let token: Option<str> = replay_token_opt(suite, trial_seed, shrunk.draws)
@@ -311,7 +318,7 @@ pub fn simulate_with(
                 WitnessOrigin.Trial {
                     attempt: k,
                     trial_seed,
-                    campaign_seed: options.seed,
+                    campaign_seed: .Some(options.seed),
                     rejected_before: rejected,
                     draws: shrunk.draws,
                     token,
@@ -330,6 +337,9 @@ pub fn simulate_with(
             }
         }
         reach.merge(trial_rt)
+    }
+    if ran == 0 {
+        return .Unknown { reason: .AllRejected, detail: "${suite}: all ${options.trials} trials were rejected (0 accepted), so nothing was sampled" }
     }
     let reach_fails: Vec<ReachFailure> = reach.check_all()
     if reach_fails.len() > 0 {
@@ -358,8 +368,6 @@ pub fn simulate_with(
             witness: Witness.Tape { witness },
             secondary,
         }
-    } else if ran == 0u64 {
-        Proof.Unknown { reason: UnknownReason.AllRejected, detail: "${suite}: all ${options.trials} trials were rejected (0 accepted), so nothing was sampled" }
     } else {
         Proof.Sampled { accepted: ran, rejected, masked: 0u64 }
     }
@@ -380,7 +388,9 @@ pub fn simulate(
 /// Replays a `bt1_` token produced by `simulate` / `simulate_with` strictly (`StrictReplay`) on a
 /// fresh per-trial `ReachTracker`, returning `Err` on token or witness drift, or `Ok(Check)`
 /// resolved strictly from that replay (so prior failures already in `reach` cannot mask a passing
-/// replay). Accepted replays merge their observations into `reach`.
+/// replay). Calls `std.tasks.fiber_seed` with the token's `trial_seed` before `body` (a no-op
+/// natively and during `const` evaluation; does not rewind `std.tasks.fiber_now()`). Accepted
+/// replays merge their observations into `reach`.
 pub fn replay_simulate(
     token: str,
     mut reach: ReachTracker,
@@ -396,6 +406,7 @@ pub fn replay_simulate(
     let limit: u64 = rp.draws.len()
     let t: std.Tape = strict_replay_bounded(rp.draws, limit)
     let trial_rt: ReachTracker = ReachTracker.new()
+    std.tasks.fiber_seed(rp.seed)
     let chk: Check = body(mut t, mut trial_rt)
     if strict_replay_drift(t, limit) is .Some(why) {
         return .Err(why)

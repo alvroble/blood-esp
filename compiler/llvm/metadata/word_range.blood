@@ -537,12 +537,13 @@ pub fn plan_words(f: BirFunction, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
 }
 
 /// The slots of `fe` a word plan may narrow: entry cells no lifetime marker resets.
-priv fn word_usable_slots(fe: FnEmitter, lifetimes: Vec<LifetimeMark>) -> buf<bool> {
+priv fn word_usable_slots(fe: FnEmitter, lifetimes: Vec<LifetimeMark>, block_ends: Vec<BlockLifetimeEnd>) -> buf<bool> {
     let usable = std.buf.filled(fe.frame.slots.len(), false)
     for i in 0..usable.len() {
         if fe.frame.slots[i] is SlotStorage.Ptr { name } && name.starts_with("%slot_") { usable.set(i, true) }
     }
     for mark in lifetimes { if mark.target is .Slot { id } { usable.set(id.to_u64(), false) } }
+    for end in block_ends { if end.target is .Slot { id } { usable.set(id.to_u64(), false) } }
     usable
 }
 

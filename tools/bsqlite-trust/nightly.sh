@@ -427,8 +427,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$SKIP_BUILD" -eq 1 ]; then
         printf '    - build_diff [required]: skip (prebuilt)\n'
+        printf '    - build_acid [required]: skip (skip_build)\n'
     else
         printf '    - build_diff [required]: tools/bsqlite-trust/build_diff.sh\n'
+        printf '    - build_acid [required]: tools/bsqlite-trust/oracle/acid.sh --build-only\n'
     fi
     printf '    - diff_selftest_mutate [required]: diff_fuzz --selftest-mutate\n'
     printf '    - diff_fast [required]: diff_fuzz --mode fast --seeds %s --steps %s\n' "$DIFF_FAST_SEEDS" "$DIFF_FAST_STEPS"
@@ -995,6 +997,21 @@ else
     record_gate "build_diff" "$(status_for_rc "$rc" 0)" "$rc" "$(elapsed_since "$t0")" 0 "{}"
 fi
 
+# 3b. build_acid (keeps standalone tools/bsqlite-trust/oracle/acid compiling)
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    record_skip "build_acid" 0 "skip_build"
+else
+    t0=$(now_s)
+    rc=0
+    acid_bin="$SCRATCH/bsqlite-acid"
+    BLOOD="$BLOOD_BIN" OUT="$acid_bin" sh "$TRUST_DIR/oracle/acid.sh" --build-only \
+        > "$OUT/logs/build_acid.log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] && [ ! -x "$acid_bin" ]; then
+        rc=1
+    fi
+    record_gate "build_acid" "$(status_for_rc "$rc" 0)" "$rc" "$(elapsed_since "$t0")" 0 "{}"
+fi
+
 # 4. diff_selftest_mutate
 if [ "$LIB_READY" -eq 0 ] || [ "$DIFF_READY" -eq 0 ]; then
     record_skip "diff_selftest_mutate" 0 "prerequisite_failed"
@@ -1003,6 +1020,17 @@ else
     rc=0
     log="$OUT/logs/diff_selftest_mutate.log"
     "$DIFF_BIN" --bsqlite "$LIB_PATH" --selftest-mutate > "$log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        for _zflag in --seeds --steps --max-failures; do
+            _zrc=0
+            _zout=$("$DIFF_BIN" --bsqlite "$LIB_PATH" "$_zflag" 0 2>&1) || _zrc=$?
+            if [ "$_zrc" -ne 2 ] || ! printf '%s\n' "$_zout" | grep -qF "diff_fuzz: $_zflag must be at least 1"; then
+                printf 'diff_selftest_mutate: zero-count guard failed for %s 0 (rc=%s): %s\n' "$_zflag" "$_zrc" "$_zout" >> "$log"
+                rc=1
+                break
+            fi
+        done
+    fi
     line=$(grep '^selftest-mutate:' "$log" 2>/dev/null | tail -n 1 || true)
     # Strip surrounding parentheses so key=value parsing handles "(orig=48 ... sig=...)".
     clean_line=$(printf '%s' "$line" | tr '()' '  ')

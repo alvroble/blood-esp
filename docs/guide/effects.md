@@ -2,9 +2,9 @@
 
 ## Signatures
 
-`fn f(x: T) -> U needs { S } fails { E }` — return first; tests infer `fails`.
+`fn f(x: T) -> U needs { S } fails { E }`: return first; tests infer `fails`.
 
-- `needs { .. }`: services/bundles the body uses; never layer/value/fn (`effect_kind_mismatch`).
+- `needs { .. }`: services/composite layers; never concrete layer/value/fn (`effect_kind_mismatch`).
 - `fails { .. }`: error types (struct/enum satisfying `Discard`; else `invalid_error_type`); a `fail` the row doesn't name is `unhandled_failure`.
 - `service S default L`: `main` can't build an `L` that can fail or has params, `let` or `defer`/`errdefer`; tests write `provide`.
 
@@ -18,8 +18,12 @@ test "clock" {
 }
 ```
 
-- One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left to right above the base regardless of base position (`provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body).
-- Single-service layers are bare (`S = L` disambiguates); `bundle B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
+- One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers
+  (`layer S.Wrap: S needs { S }`) stack left-to-right above the base in any base position
+  (`provide { S.Live, S.Auth, S.Log }`: `S.Log` innermost).
+- Services are open interfaces (pure code too): libraries ask `needs { S }`; any pkg writes a
+  `layer`.
+- Single-service layers are bare (`S = L` disambiguates); `layer B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
 
 ## Failures, `?`, `??`, try/catch
@@ -42,11 +46,19 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 ```
 
 - `fail .NotFound`, `fail .Bad { code: 42 }`, `fail .Bad(42)` infer the type from the unique `fails` variant.
-- `?` propagates; on Option/Result values it early-returns `.None`/`.Err(e)` when the fn returns that enum. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
-- `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns, even across error types; cover every failure or end `_ => ?` / `_ => v`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""` arms.
+- `?` propagates: on `Result<T, E>`, returns `.Err(e)` in a `Result`-returning fn (same `E`), else
+  raises `e` (`fails { E }`, `try`, or test; `E` an error type, not `str`). On `Option`, returns
+  `.None` (only in an `Option`-returning fn). `??` defaults a failure/`.None` (right-assoc).
+  `try f()` or `try { .. }` without `catch` turns one error type into `Result<T, E>`.
+- `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns across error types;
+  cover all or end `_ => ?` / `_ => v`. Postfix `expr catch { .. }` (same line) wraps the whole
+  operand like `try`, so `f(g()?) catch { .. }` also catches `g()?` in arguments; bind args first
+  to catch only `f`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""`
+  arms.
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
 - `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1; catch them to say more.
-- A last arm `e => ..` catches what the earlier arms leave. If that's one error type, `"$e"` prints it (with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own arm: `std.sys.IoError { path, kind } => ..`.
+- A trailing `e => ..` catches remaining errors: one type prints with `"$e"` (`Show`); for several,
+  `e` can only be re-raised (`fail e`), so match each: `std.sys.IoError { path, kind } => ..`.
 
 ## defer and errdefer
 
@@ -67,11 +79,8 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 | Code | Raised when / fix |
 |---|---|
 | `unhandled_failure` | `try`/fn misses a failure: catch or add to `fails` |
-| `unreachable_catch_arm` | arm for impossible failure: delete or fix body |
+| `unreachable_catch_arm` | arm that can't match: delete it, or check the error's type |
 | `service_wiring` | `provide` capability fn cannot hold, or no provider: add `needs` or provide at root |
 | `missing_provider` | layer needs unprovided service: add to same `provide` or `needs` one level up |
-| `ambiguous_provider` / `provider_cycle` | duplicate provider / cyclic providers |
-
-`blood --json check`: `ok` + sorted `diagnostics`.
 
 See also: `blood guide language`, `blood guide ownership`, `blood guide traps`.

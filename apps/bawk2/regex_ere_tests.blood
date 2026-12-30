@@ -11,25 +11,18 @@ priv fn find_one(pat: [u8], hay: [u8], enc: Encoding, posix_mode: bool, wrap: bo
 }
 
 priv fn is_regex_err(pat: [u8], enc: Encoding, posix_mode: bool, wrap: bool) -> bool {
-    try {
-        let _ = compile_ere(pat, enc, posix_mode, wrap)?
-        false
-    } catch {
-        RegexError.Invalid { .. } => true,
-        RegexError.TooDeep => true,
-        RegexError.BudgetExceeded => true,
-    }
+    (try compile_ere(pat, enc, posix_mode, wrap)) is .Err
 }
 
 priv fn is_too_deep(pat: [u8], enc: Encoding, wrap: bool) -> bool {
-    try {
-        let _ = translate_ere(pat, enc, false, wrap)?
-        false
-    } catch {
-        RegexError.TooDeep => true,
-        RegexError.Invalid { .. } => false,
-        RegexError.BudgetExceeded => false,
-    }
+    (try translate_ere(pat, enc, false, wrap)) is .Err(.TooDeep)
+}
+
+priv fn assert_prefilter_lit(pat: [u8], want: [u8], want_exact: bool) needs { std.test.Asserts } {
+    let pf = extract_regex_prefilter(pat, .Utf8, false)
+    let .ReqLit { needle, exact } = pf else { assert false; return }
+    assert exact == want_exact
+    assert std.bytes.eq(needle.view_of(), want)
 }
 
 priv fn subst_one(
@@ -39,15 +32,11 @@ priv fn subst_one(
     mode: SubMode,
     enc: Encoding,
     posix_mode: bool,
-) -> (u64, str) fails { RegexError } {
+) -> (u64, str) fails { RegexError, RuntimeError } {
     let cache: RegexCache = RegexCache.new()
     let h: RegexHandle = cache.get_or_compile(pat, enc, posix_mode, false)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let n: u64 = try {
-        ere_subst_into(mut cache, h, mode, repl, src, mut out, MAX_STR_BYTES)?
-    } catch {
-        RuntimeError { .. } => { assert false; 0 },
-    };
+    let n = ere_subst_into(mut cache, h, mode, repl, src, mut out, MAX_STR_BYTES)?
     (n, bytes_str(out))
 }
 
@@ -173,6 +162,121 @@ test "strict ERE errors and valid bracket, collating, and interval syntax" {
     assert find_one("\\xc3", [0x41, 0xc3, 0x42], Encoding.Utf8, false, false)? is .Some(MatchSpan { lo: 1, hi: 2 })
 }
 
+test "unclosed POSIX inner bracket constructs are rejected while valid ones match" {
+    let invalid: [str] = [
+        "[[:]",
+        "[[.]",
+        "[[=]",
+        "[^[:]",
+        "[^[.]",
+        "[^[=]",
+        "[[:alpha]",
+        "[[.a]",
+        "[[=a]",
+        "[[:a]b:]]",
+        "[[:]:]]",
+        "[[:]]",
+        "[[.]]",
+        "[[=]]",
+        "[[:",
+        "[[.",
+        "[[=",
+        "[[::]]",
+        "[[..]]",
+        "[[==]]",
+        "[[:alpha:]",
+        "[[.a.]",
+        "[[=a=]",
+        "[A-[:]",
+        "[A-[.]",
+        "[A-[=]",
+        "[a-[:]",
+        "[a-[.]",
+        "[a-[=]",
+        "([[:])",
+        "^ab[[:]",
+        "[[:]+",
+        "a[[:]*",
+        "[[.\\].]]",
+        "[[:\\]:]]",
+        "[[.a\\.]]",
+    ]
+    let one: MatchSpan = MatchSpan { lo: 1, hi: 2 }
+    for enc in [Encoding.Utf8, Encoding.Single] {
+        for posix in [false, true] {
+            for pat in invalid {
+                assert (try compile_ere(pat, enc, posix, false)) is .Err(.Invalid)
+            }
+            assert (try compile_ere("[[:]", enc, posix, true)) is .Err(.Invalid)
+            assert extract_regex_prefilter("foo[[:]bar", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("foo[[.]bar", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("foo[[=]bar", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("foo[A-[:]bar", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("(foo[[:]bar)", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("foo.bar[[:alpha:]", enc, posix) is Prefilter.Any
+            assert extract_regex_prefilter("foo.bar[a\\", enc, posix) is Prefilter.Any
+
+            assert find_one("[[.].]]", "a]b", enc, posix, false)? == .Some(one)
+            assert find_one("[[=]=]]", "a]b", enc, posix, false)? == .Some(one)
+            assert find_one("[[...]]", "a.b", enc, posix, false)? == .Some(one)
+            assert find_one("[[===]]", "a=b", enc, posix, false)? == .Some(one)
+            assert find_one("[[./.]]", "a/b", enc, posix, false)? == .Some(one)
+            assert find_one("[[:alpha:]]", "1a2", enc, posix, false)? == .Some(one)
+            assert find_one("[A-[.Z.]]", "1M2", enc, posix, false)? == .Some(one)
+            assert find_one("[[.].]-z]", "1a2", enc, posix, false)? == .Some(one)
+            assert find_one("[\\[:]", "a[b", enc, posix, false)? == .Some(one)
+            assert find_one("[\\[:]", "a:b", enc, posix, false)? == .Some(one)
+            assert find_one("[\\[.]", "a[b", enc, posix, false)? == .Some(one)
+            assert find_one("[\\[.]", "a.b", enc, posix, false)? == .Some(one)
+            assert find_one("[[.\\.]]", "a\\b", enc, posix, false)? == .Some(one)
+            assert find_one("[[]", "a[b", enc, posix, false)? == .Some(one)
+            assert find_one("[[a]", "1a2", enc, posix, false)? == .Some(one)
+            assert find_one("[:]", "a:b", enc, posix, false)? == .Some(one)
+            assert find_one("[.]", "a.b", enc, posix, false)? == .Some(one)
+            assert find_one("[=]", "a=b", enc, posix, false)? == .Some(one)
+        }
+        assert parse_one_bracket_at("[[:]", 0, enc) is .None
+        assert parse_one_bracket_at("[[.]", 0, enc) is .None
+        assert parse_one_bracket_at("[[=]", 0, enc) is .None
+        assert parse_one_bracket_at("[A-[:]", 0, enc) is .None
+    }
+    assert std.bytes.eq(strip_outer_parens("([[:])"), "([[:])")
+    assert std.bytes.eq(strip_outer_parens("([[.])"), "([[.])")
+    assert std.bytes.eq(strip_outer_parens("([[=])"), "([[=])")
+    assert std.bytes.eq(strip_outer_parens("([[:alpha:]])"), "[[:alpha:]]")
+}
+
+test "UTF-8 [[:alpha:]] keeps alnum == alpha | digit for non-ASCII Nd" {
+    // Non-ASCII Nd: Arabic-Indic U+0660, Devanagari U+0966, fullwidth U+FF10.
+    for d in ["٠", "०", "０"] {
+        let full = MatchSpan { lo: 0, hi: d.len }
+        assert find_one("[[:alpha:]]", d, .Utf8, false, false)? == .Some(full)
+        assert find_one("[[:alpha:]_]", d, .Utf8, false, false)? == .Some(full)
+        assert find_one("[^[:alpha:]]", d, .Utf8, false, false)? is .None
+        assert find_one("[[:alnum:]]", d, .Utf8, false, false)? == .Some(full)
+        assert find_one("[[:digit:]]", d, .Utf8, false, false)? is .None
+        assert find_one("[^[:alpha:][:digit:]]", d, .Utf8, false, false)? is .None
+    }
+    for d in ["0", "5", "9"] {
+        let one = MatchSpan { lo: 0, hi: 1 }
+        assert find_one("[[:alpha:]]", d, .Utf8, false, false)? is .None
+        assert find_one("[[:alnum:]]", d, .Utf8, false, false)? == .Some(one)
+        assert find_one("[[:digit:]]", d, .Utf8, false, false)? == .Some(one)
+    }
+    for ch in ["a", "Z", "é", "α"] {
+        let full = MatchSpan { lo: 0, hi: ch.len }
+        assert find_one("[[:alpha:]]", ch, .Utf8, false, false)? == .Some(full)
+        assert find_one("[^[:alpha:]]", ch, .Utf8, false, false)? is .None
+    }
+    let span = find_one("[[:alpha:]_]+", "٠_éα0", .Utf8, false, false)?
+    assert span == .Some(MatchSpan { lo: 0, hi: 7 })
+    // Single-byte (C/POSIX) mode stays ASCII-only.
+    assert find_one("[[:alpha:]]", "٠", .Single, false, false)? is .None
+    assert find_one("[[:alpha:]]", "é", .Single, false, false)? is .None
+    assert find_one("[[:alpha:]]", "a", .Single, false, false)? == .Some(MatchSpan { lo: 0, hi: 1 })
+    assert find_one("[[:alpha:]]", "0", .Single, false, false)? is .None
+}
+
 test "ere_subst_into matches gawk in default and posix modes plus zero-length matches" {
     // 2 raw backslashes: default keeps 2, posix collapses to 1
     let (n1, s1) = subst_one("b", "\\\\", "abc", SubMode.Sub, Encoding.Utf8, false)?
@@ -265,35 +369,19 @@ test "RegexCache keying, generation check, pinning, and LRU eviction" {
 
     // Pinned big entry causes BudgetExceeded without evicting it
     bcache.pin(hb2)
-    let failed_budget: bool = try {
-        let _ = bcache.get_or_compile(big1.view_of(), Encoding.Single, false, false)?
-        false
-    } catch {
-        RegexError.BudgetExceeded => true,
-        RegexError.Invalid { .. } => false,
-        RegexError.TooDeep => false,
-    }
-    assert failed_budget && bcache.is_live(hb2)
+    assert (try bcache.get_or_compile(big1, .Single, false, false)) is .Err(.BudgetExceeded)
+    assert bcache.is_live(hb2)
     bcache.unpin(hb2)
 }
 
 test "extract_regex_prefilter and anchor_zero semantics" {
-    match extract_regex_prefilter("hello", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert exact && std.bytes.eq(needle.view_of(), "hello"),
-        _ => assert false,
-    }
-    match extract_regex_prefilter("(((hello)))", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert exact && std.bytes.eq(needle.view_of(), "hello"),
-        _ => assert false,
-    }
+    assert_prefilter_lit("hello", "hello", true)
+    assert_prefilter_lit("(((hello)))", "hello", true)
     match extract_regex_prefilter("foo|bar|baz", Encoding.Utf8, false) {
         .AnyOf { needles, exact } => assert exact && needles.len() == 3,
         _ => assert false,
     }
-    match extract_regex_prefilter("^hello", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert !exact && std.bytes.eq(needle.view_of(), "hello"),
-        _ => assert false,
-    }
+    assert_prefilter_lit("^hello", "hello", false)
     assert extract_regex_prefilter("", Encoding.Utf8, false) is Prefilter.Any
     assert extract_regex_prefilter("a|", Encoding.Utf8, false) is Prefilter.Any
     // 17 distinct literal arms exceeds the 16-arm AnyOf cap -> Prefilter.Any
@@ -339,26 +427,12 @@ test "edge cases: const_count, full-pin refusal, paragraph_wrap, escapes, and pr
         pc.pin(h)
         if i == 0 { first_h = h; pc.pin(h) }
     }
-    let full_err: bool = try {
-        let _ = pc.get_or_compile("overflow", Encoding.Utf8, false, false)?
-        false
-    } catch {
-        RegexError.BudgetExceeded => true,
-        RegexError.Invalid { .. } => false,
-        RegexError.TooDeep => false,
-    }
-    assert full_err && pc.is_live(first_h)
+    assert (try pc.get_or_compile("overflow", .Utf8, false, false)) is .Err(.BudgetExceeded)
+    assert pc.is_live(first_h)
     // Double-pin requires two unpins before becoming evictable
     pc.unpin(first_h)
-    let still_full: bool = try {
-        let _ = pc.get_or_compile("overflow", Encoding.Utf8, false, false)?
-        false
-    } catch {
-        RegexError.BudgetExceeded => true,
-        RegexError.Invalid { .. } => false,
-        RegexError.TooDeep => false,
-    }
-    assert still_full && pc.is_live(first_h)
+    assert (try pc.get_or_compile("overflow", .Utf8, false, false)) is .Err(.BudgetExceeded)
+    assert pc.is_live(first_h)
     pc.unpin(first_h)
     let h_ov: RegexHandle = pc.get_or_compile("overflow", Encoding.Utf8, false, false)?
     assert pc.is_live(h_ov) && !pc.is_live(first_h)
@@ -414,18 +488,9 @@ test "edge cases: const_count, full-pin refusal, paragraph_wrap, escapes, and pr
         .AnyOf { needles, exact } => assert exact && needles.len() == 16,
         _ => assert false,
     }
-    match extract_regex_prefilter("dup|dup", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert exact && std.bytes.eq(needle.view_of(), "dup"),
-        _ => assert false,
-    }
-    match extract_regex_prefilter("foo\\.bar", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert exact && std.bytes.eq(needle.view_of(), "foo.bar"),
-        _ => assert false,
-    }
-    match extract_regex_prefilter("[0-9]+ERROR[0-9]+", Encoding.Utf8, false) {
-        .ReqLit { needle, exact } => assert !exact && std.bytes.eq(needle.view_of(), "ERROR"),
-        _ => assert false,
-    }
+    assert_prefilter_lit("dup|dup", "dup", true)
+    assert_prefilter_lit("foo\\.bar", "foo.bar", true)
+    assert_prefilter_lit("[0-9]+ERROR[0-9]+", "ERROR", false)
     assert extract_regex_prefilter("\\xc3", Encoding.Utf8, false) is Prefilter.Any
     assert extract_regex_prefilter("[z-a]", Encoding.Utf8, false) is Prefilter.Any
     // Disjunctive required_literals must never collapse to a single unrequired arm
@@ -500,55 +565,25 @@ test "ere_subst_into enforces max_bytes without overflow across literal, general
     // Literal plain gsub exact boundary succeeds; one byte over fails RuntimeError.
     assert ere_subst_into(mut rc, h_sp, SubMode.Gsub, "12", "   ", mut out, 6u64)? == 3
     assert std.bytes.eq(out.view_of(), "121212")
-    let lit_over: bool = try {
-        let _ = ere_subst_into(mut rc, h_sp, SubMode.Gsub, "12", "   ", mut out, 5u64)?
-        false
-    } catch {
-        RuntimeError { .. } => true,
-    }
-    assert lit_over
+    assert (try ere_subst_into(mut rc, h_sp, .Gsub, "12", "   ", mut out, 5)) is .Err
 
     // Literal plain sub enforces cap on replacement and tail.
-    let sub_over: bool = try {
-        let _ = ere_subst_into(mut rc, h_sp, SubMode.Sub, "1234", "a b", mut out, 5u64)?
-        false
-    } catch {
-        RuntimeError { .. } => true,
-    }
-    assert sub_over
+    assert (try ere_subst_into(mut rc, h_sp, .Sub, "1234", "a b", mut out, 5)) is .Err
 
     // General regex gsub enforces cap.
     let h_re: RegexHandle = rc.get_or_compile("[ab]", Encoding.Utf8, false, false)?
     assert ere_subst_into(mut rc, h_re, SubMode.Gsub, "xy", "ab", mut out, 4u64)? == 2
-    let re_over: bool = try {
-        let _ = ere_subst_into(mut rc, h_re, SubMode.Gsub, "xy", "ab", mut out, 3u64)?
-        false
-    } catch {
-        RuntimeError { .. } => true,
-    }
-    assert re_over
+    assert (try ere_subst_into(mut rc, h_re, .Gsub, "xy", "ab", mut out, 3)) is .Err
 
     // & expansion enforces cap (and exact boundary succeeds).
     let h_w: RegexHandle = rc.get_or_compile("word", Encoding.Utf8, false, false)?
     assert ere_subst_into(mut rc, h_w, SubMode.Sub, "&&", "word", mut out, 8u64)? == 1
     assert std.bytes.eq(out.view_of(), "wordword")
-    let amp_over: bool = try {
-        let _ = ere_subst_into(mut rc, h_w, SubMode.Sub, "&&&", "word", mut out, 8u64)?
-        false
-    } catch {
-        RuntimeError { .. } => true,
-    }
-    assert amp_over
+    assert (try ere_subst_into(mut rc, h_w, .Sub, "&&&", "word", mut out, 8)) is .Err
 
     // Zero-length match expansion enforces cap including stepped byte.
     let h_emp: RegexHandle = rc.get_or_compile("", Encoding.Utf8, false, false)?
-    let emp_over: bool = try {
-        let _ = ere_subst_into(mut rc, h_emp, SubMode.Gsub, "xx", "ab", mut out, 7u64)?
-        false
-    } catch {
-        RuntimeError { .. } => true,
-    }
-    assert emp_over
+    assert (try ere_subst_into(mut rc, h_emp, .Gsub, "xx", "ab", mut out, 7)) is .Err
     assert ere_subst_into(mut rc, h_emp, SubMode.Gsub, "xx", "ab", mut out, 8u64)? == 3
 }
 
@@ -810,4 +845,248 @@ test "lone ')' without a matching '(' is treated as a literal character" {
             assert is_regex_err(")$^", enc, posix, false)
         }
     }
+}
+
+test "equal-length literal substitution patches in place and respects plain-replacement boundaries" {
+    let alpha_lo: str = "abcdefghijklmnopqrstuvwx"
+    let alpha_hi: str = "ABCDEFGHIJKLMNOPQRSTUVWX"
+    let widths: [u64] = [1, 2, 3, 4, 8, 9, 16, 17, 24]
+    for m in widths {
+        let pat: str = alpha_lo[0..m].clone()
+        let repl: str = alpha_hi[0..m].clone()
+        let (n0s, o0s) = subst_one(pat, repl, pat, .Sub, .Utf8, false)?
+        assert n0s == 1
+        assert o0s == repl
+        let (n0g, o0g) = subst_one(pat, repl, pat, .Gsub, .Utf8, false)?
+        assert n0g == 1
+        assert o0g == repl
+
+        let s_start: str = pat.clone()
+        s_start.push("!")
+        let w_start: str = repl.clone()
+        w_start.push("!")
+        let (n1, o1) = subst_one(pat, repl, s_start, .Sub, .Utf8, false)?
+        assert n1 == 1
+        assert o1 == w_start
+        let (n1g, o1g) = subst_one(pat, repl, s_start, .Gsub, .Utf8, false)?
+        assert n1g == 1
+        assert o1g == w_start
+
+        let s_mid: str = "_"
+        s_mid.push(pat)
+        s_mid.push("!")
+        let w_mid: str = "_"
+        w_mid.push(repl)
+        w_mid.push("!")
+        let (n2, o2) = subst_one(pat, repl, s_mid, .Sub, .Utf8, false)?
+        assert n2 == 1
+        assert o2 == w_mid
+        let (n2g, o2g) = subst_one(pat, repl, s_mid, .Gsub, .Utf8, false)?
+        assert n2g == 1
+        assert o2g == w_mid
+
+        let s_end: str = "_"
+        s_end.push(pat)
+        let w_end: str = "_"
+        w_end.push(repl)
+        let (n3, o3) = subst_one(pat, repl, s_end, .Sub, .Utf8, false)?
+        assert n3 == 1
+        assert o3 == w_end
+        let (n3g, o3g) = subst_one(pat, repl, s_end, .Gsub, .Utf8, false)?
+        assert n3g == 1
+        assert o3g == w_end
+
+        let s_adj: str = pat.clone()
+        s_adj.push(pat)
+        s_adj.push(pat)
+        let w_adj: str = repl.clone()
+        w_adj.push(repl)
+        w_adj.push(repl)
+        let (n4, o4) = subst_one(pat, repl, s_adj, .Gsub, .Utf8, false)?
+        assert n4 == 3
+        assert o4 == w_adj
+        let w_sub: str = repl.clone()
+        w_sub.push(pat)
+        w_sub.push(pat)
+        let (n4s, o4s) = subst_one(pat, repl, s_adj, .Sub, .Utf8, false)?
+        assert n4s == 1
+        assert o4s == w_sub
+    }
+    let (n_ov, o_ov) = subst_one("aa", "bb", "aaa", .Gsub, .Utf8, false)?
+    assert n_ov == 1
+    assert o_ov == "bba"
+    let (n_ovs, o_ovs) = subst_one("aa", "bb", "aaa", .Sub, .Utf8, false)?
+    assert n_ovs == 1
+    assert o_ovs == "bba"
+    let (n_ne1, o_ne1) = subst_one("ab", "\\&", "xaby", .Gsub, .Utf8, false)?
+    assert n_ne1 == 1
+    assert o_ne1 == "x&y"
+    let (n_ne2, o_ne2) = subst_one("ab", "&!", "xaby", .Gsub, .Utf8, false)?
+    assert n_ne2 == 1
+    assert o_ne2 == "xab!y"
+    let (n_ne3, o_ne3) = subst_one("abcdefgh", "ppppppp&", "xabcdefghy", .Gsub, .Utf8, false)?
+    assert n_ne3 == 1
+    assert o_ne3 == "xpppppppabcdefghy"
+
+    for pl in ["", "p", "ppppppp", "pppppppp", "ppppppppp", "pppppppppppppppp"] {
+        assert replacement_is_plain(pl)
+    }
+    assert !replacement_is_plain("&")
+    assert !replacement_is_plain("&ppppppp")
+    assert !replacement_is_plain("ppppppp&")
+    assert !replacement_is_plain("&pppppppp")
+    assert !replacement_is_plain("pppppppp&")
+    assert !replacement_is_plain("ppppppppppppppp&")
+    assert !replacement_is_plain("\\&")
+    assert !replacement_is_plain("\\")
+    assert !replacement_is_plain("pppppp\\&")
+    assert !replacement_is_plain("ppppppp\\&")
+    assert !replacement_is_plain("ppppppp\\")
+    assert !replacement_is_plain("pppppppp\\")
+    assert !replacement_is_plain("pppppp\\\\")
+
+    let plain_lens: [u64] = [0, 1, 7, 8, 9, 16]
+    for n in plain_lens {
+        let plain_s: str = ""
+        for _ in 0..n { plain_s.push("p") }
+        let w_lit: str = "a"
+        w_lit.push(plain_s)
+        w_lit.push("c")
+        let (nl, ol) = subst_one("b", plain_s, "abc", .Sub, .Utf8, false)?
+        assert nl == 1
+        assert ol == w_lit
+        let w_re: str = "x"
+        w_re.push(plain_s)
+        w_re.push("y")
+        let (nr, og) = subst_one("[0-9]+", plain_s, "x12y", .Sub, .Utf8, false)?
+        assert nr == 1
+        assert og == w_re
+    }
+
+    let amp_pads: [(u64, u64)] = [(0, 0), (0, 7), (7, 0), (0, 8), (8, 0)]
+    for (ap, asuf) in amp_pads {
+        let rep: str = ""
+        for _ in 0..ap { rep.push("p") }
+        rep.push("&")
+        for _ in 0..asuf { rep.push("p") }
+        let w_lit: str = "a"
+        for _ in 0..ap { w_lit.push("p") }
+        w_lit.push("b")
+        for _ in 0..asuf { w_lit.push("p") }
+        w_lit.push("c")
+        let (nl, ol) = subst_one("b", rep, "abc", .Sub, .Utf8, false)?
+        assert nl == 1
+        assert ol == w_lit
+        let w_re: str = "x"
+        for _ in 0..ap { w_re.push("p") }
+        w_re.push("12")
+        for _ in 0..asuf { w_re.push("p") }
+        w_re.push("y")
+        let (nr, og) = subst_one("[0-9]+", rep, "x12y", .Sub, .Utf8, false)?
+        assert nr == 1
+        assert og == w_re
+    }
+
+    let bs: str = "\\"
+    let two_bs: str = bs.clone()
+    two_bs.push(bs)
+
+    let esc_pads: [u64] = [0, 6, 7, 8]
+    for pad in esc_pads {
+        let rep_a: str = ""
+        for _ in 0..pad { rep_a.push("p") }
+        rep_a.push(bs)
+        rep_a.push("&")
+        let wl: str = "a"
+        for _ in 0..pad { wl.push("p") }
+        wl.push("&")
+        wl.push("c")
+        let (nl, ol) = subst_one("b", rep_a, "abc", .Sub, .Utf8, false)?
+        assert nl == 1
+        assert ol == wl
+        let wr: str = "x"
+        for _ in 0..pad { wr.push("p") }
+        wr.push("&")
+        wr.push("y")
+        let (nr, og) = subst_one("[0-9]+", rep_a, "x12y", .Sub, .Utf8, false)?
+        assert nr == 1
+        assert og == wr
+
+        let rep_b: str = ""
+        for _ in 0..pad { rep_b.push("p") }
+        rep_b.push(bs)
+        rep_b.push(bs)
+        let wl2: str = "a"
+        for _ in 0..pad { wl2.push("p") }
+        wl2.push(two_bs)
+        wl2.push("c")
+        let (nl2, ol2) = subst_one("b", rep_b, "abc", .Sub, .Utf8, false)?
+        assert nl2 == 1
+        assert ol2 == wl2
+        let wr2: str = "x"
+        for _ in 0..pad { wr2.push("p") }
+        wr2.push(two_bs)
+        wr2.push("y")
+        let (nr2, og2) = subst_one("[0-9]+", rep_b, "x12y", .Sub, .Utf8, false)?
+        assert nr2 == 1
+        assert og2 == wr2
+
+        let wl2p: str = "a"
+        for _ in 0..pad { wl2p.push("p") }
+        wl2p.push(bs)
+        wl2p.push("c")
+        let (nl2p, ol2p) = subst_one("b", rep_b, "abc", .Sub, .Utf8, true)?
+        assert nl2p == 1
+        assert ol2p == wl2p
+        let wr2p: str = "x"
+        for _ in 0..pad { wr2p.push("p") }
+        wr2p.push(bs)
+        wr2p.push("y")
+        let (nr2p, og2p) = subst_one("[0-9]+", rep_b, "x12y", .Sub, .Utf8, true)?
+        assert nr2p == 1
+        assert og2p == wr2p
+    }
+
+    let (ns, out_s) = subst_one("aaaa", "bb", "xaaaay", .Sub, .Utf8, false)?
+    assert ns == 1
+    assert out_s == "xbby"
+    let (ng, og) = subst_one("aa", "b", "aaaa", .Gsub, .Utf8, false)?
+    assert ng == 2
+    assert og == "bb"
+    let (ne, oe) = subst_one("a", "", "banana", .Gsub, .Utf8, false)?
+    assert ne == 3
+    assert oe == "bnn"
+
+    let cache: RegexCache = RegexCache.new()
+    let h_b: RegexHandle = cache.get_or_compile("b", .Utf8, false, false)?
+    let h_a: RegexHandle = cache.get_or_compile("a", .Utf8, false, false)?
+    let h_dig: RegexHandle = cache.get_or_compile("[0-9]+", .Utf8, false, false)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("STALE")
+    let n_hit: u64 = ere_subst_into(mut cache, h_b, .Sub, "B", "abc", mut out, MAX_STR_BYTES)?
+    assert n_hit == 1
+    assert std.bytes.eq(out.view_of(), "aBc")
+    out.clear()
+    out.push_str("STALE")
+    let n_miss: u64 = ere_subst_into(mut cache, h_b, .Sub, "B", "zzz", mut out, MAX_STR_BYTES)?
+    assert n_miss == 0
+    assert std.bytes.eq(out.view_of(), "STALE")
+    out.clear()
+    out.push_str("STALE")
+    let n_rhit: u64 = ere_subst_into(mut cache, h_dig, .Sub, "N", "x12y", mut out, MAX_STR_BYTES)?
+    assert n_rhit == 1
+    assert std.bytes.eq(out.view_of(), "xNy")
+    out.clear()
+    out.push_str("STALE")
+    let n_rmiss: u64 = ere_subst_into(mut cache, h_dig, .Sub, "N", "abc", mut out, MAX_STR_BYTES)?
+    assert n_rmiss == 0
+    assert std.bytes.eq(out.view_of(), "STALE")
+
+    let src9: str = "a12345678"
+    out.clear()
+    let n_max: u64 = ere_subst_into(mut cache, h_a, .Gsub, "b", src9, mut out, 9)?
+    assert n_max == 1
+    assert std.bytes.eq(out.view_of(), "b12345678")
+    out.clear()
+    assert (try ere_subst_into(mut cache, h_a, .Gsub, "b", src9, mut out, 8)) is .Err
 }

@@ -1,10 +1,15 @@
-/// The ANSI color policy (`std.sys.ColorMode`) and whether escapes are enabled on a descriptor.
+/// The ANSI color policy (`std.sys.ColorMode`), terminal capability tier (`std.sys.ColorDepth`),
+/// and whether escapes are enabled on a descriptor.
 namespace std;
 
 /// When output is painted with ANSI color: never, always, or auto (a terminal, honoring
 /// `NO_COLOR`, `FORCE_COLOR`, and `CLICOLOR_FORCE`).
 @derive(std.Eq, std.Show, Copy)
 pub enum std.sys.ColorMode { Never, Always, Auto }
+
+/// Terminal ANSI color capability tier, ordered from least to most expressive.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub enum std.sys.ColorDepth { Mono, C16, C256, Truecolor }
 
 /// Parses exactly `"never"`, `"always"` or `"auto"`, failing `std.Malformed { at: 0 }`
 /// otherwise.
@@ -44,23 +49,16 @@ priv fn no_color(v: Option<str>) -> bool {
 ///      terminal processing on real consoles.
 pub fn std.sys.ColorMode.is_enabled(c: std.sys.ColorMode, fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     match c {
-        std.sys.ColorMode.Never => false,
-        std.sys.ColorMode.Always => {
-            if std.os.target() is .Windows {
-                std.sys.enable_vt_if_console(fd)
-            } else {
-                true
-            }
-        },
-        std.sys.ColorMode.Auto => {
+        .Never => false,
+        .Always => std.sys.enable_vt_if_console(fd),
+        .Auto => {
             if no_color(std.sys.Env.var("NO_COLOR")) {
                 return false
             }
-            if force_color(std.sys.Env.var("FORCE_COLOR")) || force_color(std.sys.Env.var("CLICOLOR_FORCE")) {
-                if std.os.target() is .Windows {
-                    return std.sys.enable_vt_if_console(fd)
-                }
-                return true
+            if force_color(std.sys.Env.var("FORCE_COLOR"))
+                || force_color(std.sys.Env.var("CLICOLOR_FORCE"))
+            {
+                return std.sys.enable_vt_if_console(fd)
             }
             if (std.sys.Env.var("CLICOLOR") ?? "") == "0" {
                 return false
@@ -71,11 +69,7 @@ pub fn std.sys.ColorMode.is_enabled(c: std.sys.ColorMode, fd: i32) -> bool needs
             if !std.sys.Stdio.is_tty(fd) {
                 return false
             }
-            if std.os.target() is .Windows {
-                std.sys.enable_vt_if_console(fd)
-            } else {
-                true
-            }
+            std.sys.enable_vt_if_console(fd)
         },
     }
 }

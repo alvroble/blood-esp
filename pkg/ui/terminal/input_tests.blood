@@ -111,7 +111,7 @@ test "key_from_host maps navigation F1-F12 editing and Ctrl letters" {
     assert key_from_host(ui.engine.HOST_KEY_ESCAPE, none) == .Some(.Escape)
     assert key_from_host(ui.engine.HOST_KEY_BACKSPACE, none) == .Some(.Backspace)
     assert key_from_host(ui.engine.HOST_KEY_SPACE, none) == .Some(.Char(32u32))
-    assert key_from_host(63271i32, none) == .Some(.Insert)
+    assert key_from_host(ui.engine.HOST_KEY_INSERT, none) == .Some(.Insert)
     assert key_from_host(3i32, ctrl) == .Some(.Char(99u32))
     assert key_from_host(10i32, ctrl) == .Some(.Char(106u32))
     assert key_from_host(10i32, none) == .Some(.Enter)
@@ -313,10 +313,18 @@ test "EV_KEY_UP pairs with EV_TEXT scalar for shifted symbols, rollover, chords,
     let .Some(PaneInput.Key(rb)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 51i32, 20i32, 12u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
     assert ra.key == vt.Key.Char(64u32) && rb.key == vt.Key.Char(35u32)
 
-    // EV_TEXT carrying unshifted key in a pairs directly without a preceding EV_KEY.
+    // EV_TEXT carrying unshifted key in a pairs directly without a preceding EV_KEY, including
+    // overlapping Shift+2 ('@') and Shift+3 ('#') when EV_KEY_UP carries a hardware scancode.
     let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 50i32, 64i32, 13u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
     let .Some(PaneInput.Key(rd)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, 0u32, 50i32, 0i32, 14u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
     assert rd.key == vt.Key.Char(64u32)
+    let other_context = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 50, 64, 14), m, size, 0.0, 0.0, other_context, "", mut tracker)
+    let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 51, 35, 14), m, size, 0.0, 0.0, other_context, "", mut tracker)
+    let .Some(.Key(rel_two)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 50, 0x03, 14), m, size, 0.0, 0.0, other_context, "", mut tracker) else { assert false; return }
+    let .Some(.Key(rel_three)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, shift, 51, 0x04, 14), m, size, 0.0, 0.0, other_context, "", mut tracker) else { assert false; return }
+    assert rel_two.key == .Char(64)
+    assert rel_three.key == .Char(35)
 
     // Standalone EV_TEXT with a == 0 (macOS shell) pairs with EV_KEY_UP and does not hijack Ctrl+c or named keys.
     let _ = translate_host_event(int_ev(ui.engine.EV_TEXT, shift, 0i32, 64i32, 15u64), m, size, 0.0, 0.0, ctx, "", mut tracker)
@@ -403,4 +411,80 @@ test "translate_host_event maps UI_MOD_REPEAT to KeyAction.Repeat and guards Saf
     let t3: InputTracker = InputTracker.new()
     let .Some(PaneInput.Key(rel_key)) = translate_host_event(int_ev(ui.engine.EV_KEY_UP, repeat, ui.engine.HOST_KEY_ENTER, 36i32, 50u64), m, size, 0.0, 0.0, ctx, "", mut t3) else { assert false; return }
     assert rel_key.action is vt.KeyAction.Release
+}
+
+test "translate_host_event decodes left right and middle pointer buttons on down and up" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .MacOs }
+    let tracker: InputTracker = InputTracker.new()
+    let right: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    let middle: u32 = 2u32 << ui.engine.BUTTON_SHIFT
+
+    let .Some(PaneInput.PointerDown { button: dl, clicks: cl, mods: ml, .. }) = translate_host_event(int_ev(ui.engine.EV_DOWN, 0u32, 160i32, 160i32, 100u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert dl == vt.MouseButton.Left && cl == .Single && !ml.shift && !ml.ctrl && !ml.super_key && !ml.alt
+    let .Some(PaneInput.PointerUp { button: ul, mods: ml_up, .. }) = translate_host_event(int_ev(ui.engine.EV_UP, 0u32, 160i32, 160i32, 101u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert ul == vt.MouseButton.Left && !ml_up.shift && !ml_up.ctrl && !ml_up.super_key && !ml_up.alt
+
+    // Right button carries Shift (bit 2); button bits 16..17 never leak into modifiers.
+    // A right-click immediately after a left-click at the same point starts a fresh Single streak.
+    let .Some(PaneInput.PointerDown { button: dr, clicks: cr, mods: mr, .. }) = translate_host_event(int_ev(ui.engine.EV_DOWN, right | 2u32, 160i32, 160i32, 102u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert dr == vt.MouseButton.Right && cr == .Single && mr.shift && !mr.ctrl && !mr.super_key && !mr.alt
+    let .Some(PaneInput.PointerUp { button: ur, mods: mr_up, .. }) = translate_host_event(int_ev(ui.engine.EV_UP, right | 2u32, 160i32, 160i32, 103u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert ur == vt.MouseButton.Right && mr_up.shift && !mr_up.ctrl && !mr_up.super_key && !mr_up.alt
+
+    let .Some(PaneInput.PointerDown { button: dm, clicks: cm, mods: mm, .. }) = translate_host_event(int_ev(ui.engine.EV_DOWN, middle, 160i32, 160i32, 104u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert dm == vt.MouseButton.Middle && cm == .Single && !mm.shift && !mm.ctrl && !mm.super_key && !mm.alt
+    let .Some(PaneInput.PointerUp { button: um, mods: mm_up, .. }) = translate_host_event(int_ev(ui.engine.EV_UP, middle, 160i32, 160i32, 105u64), m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert um == vt.MouseButton.Middle && !mm_up.shift && !mm_up.ctrl && !mm_up.super_key && !mm_up.alt
+}
+
+priv fn encode_key_bytes(ev: vt.KeyEvent, cfg: vt.KeyEncodeConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    vt.encode_key_into(ev, cfg, mut out)
+    out.to_str() ?? ""
+}
+
+test "translate_host_event and encode_key_into preserve legacy Ctrl+Shift+- and Ctrl+Shift+/" {
+    let m = CellMetrics {
+        cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0,
+    }
+    let size = vt.GridSize.new(24, 80)
+    let ctx = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    let tracker = InputTracker.new()
+    let cfg = vt.KeyEncodeConfig {}
+    let cfg_alt = vt.KeyEncodeConfig { option_as_alt: .Both }
+    let ctrl: u32 = 1
+    let shift: u32 = 2
+    let alt: u32 = 4
+
+    let cases: [(u32, i32, vt.KeyEncodeConfig, str); 5] = [
+        (ctrl | shift, 45, cfg, "\x1f"),
+        (ctrl | shift, 47, cfg, "\x7f"),
+        (ctrl, 47, cfg, "\x1f"),
+        (ctrl | shift | alt, 45, cfg_alt, "\x1b\x1f"),
+        (ctrl | shift | alt, 47, cfg_alt, "\x1b\x7f"),
+    ]
+    let t_ns: u64 = 1
+    for (mods, code, enc_cfg, want) in cases {
+        let raw = int_ev(ui.engine.EV_KEY, mods, code, 0, t_ns)
+        t_ns += 1
+        let got = translate_host_event(raw, m, size, 0.0, 0.0, ctx, "", mut tracker)
+        let .Some(.Key(kev)) = got else {
+            assert false
+            return
+        }
+        assert encode_key_bytes(kev, enc_cfg) == want
+    }
+
+    // Explicit shifted_key or text is never overridden by the bare-chord fallback.
+    let cs = mods_from_host_for(ctrl | shift, .Other)
+    let minus_sh = vt.KeyEvent { key: .Char(45), mods: cs, shifted_key: .Some(43) }
+    let minus_tx = vt.KeyEvent { key: .Char(45), mods: cs, text: "+" }
+    let slash_sh = vt.KeyEvent { key: .Char(47), mods: cs, shifted_key: .Some(43) }
+    let slash_tx = vt.KeyEvent { key: .Char(47), mods: cs, text: "+" }
+    assert encode_key_bytes(minus_sh, cfg) == "+"
+    assert encode_key_bytes(minus_tx, cfg) == "+"
+    assert encode_key_bytes(slash_sh, cfg) == "\x1f"
+    assert encode_key_bytes(slash_tx, cfg) == "\x1f"
 }

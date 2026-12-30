@@ -175,7 +175,7 @@ priv fn ws_capture_profile(pane: PaneState) -> PaneProfile {
 
 /// Encodes non-default terminal input/protocol modes and active Kitty keyboard flags so
 /// reattaching a detached tab restores mode state without losing mode bits.
-priv fn ws_push_osc_rgb(mut out: str, cmd: str, c: Srgb) {
+priv fn ws_push_osc_rgb(mut out: str, cmd: str, c: vt.Rgb) {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     b.push_byte(0x1Bu8)
     b.push_byte(']')
@@ -192,7 +192,7 @@ priv fn ws_push_osc_rgb(mut out: str, cmd: str, c: Srgb) {
     out.push(b.to_str() ?? "")
 }
 
-priv fn ws_encode_mode_restore(t: vt.Terminal, sel_bg: Option<Srgb>, sel_fg: Option<Srgb>) -> str {
+priv fn ws_encode_mode_restore(t: vt.Terminal, sel_bg: Option<vt.Rgb>, sel_fg: Option<vt.Rgb>) -> str {
     let m: vt.Modes = t.modes()
     let out: str = std.text.with_capacity(64u64)
     if m.app_cursor { out.push("\x1b[?1h") }
@@ -288,10 +288,15 @@ priv fn ws_reattach_tab(tab: DetachedTab, now_ns: u64) -> PaneState {
 }
 
 priv fn ws_pane_is_detachable(pane: PaneState) -> bool {
+    let saved_shift_only = match pane.term.primary.saved {
+        .Some(sv) => (sv.single_shift is .Some) && !pane.term.primary.has_single_shift(),
+        .None => false,
+    }
     !(pane.term.modes().screen is vt.ActiveScreen.Alternate)
         && (pane.term.parser.state is vt.ParserState.Ground)
         && pane.term.parser.utf8_need == 0u8
-        && pane.term.primary.kitty.len <= 1u8
+        && !saved_shift_only
+        && pane.term.primary.kitty.len() <= 1
         && pane.term.kitty_image_count() == 0u64
         && !pane.term.kitty_has_pending()
         && pane.term.glyph_count() == 0u64
