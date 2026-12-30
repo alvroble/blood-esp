@@ -458,7 +458,7 @@ pub fn ensure_in_trap_global(mut out: str) {
 priv fn longjmp_sym_for(mut out: str, target: LlvmTarget) -> str {
     let sj = target_setjmp_abi(target)
     let sym = "@${sj.longjmp_sym}"
-    if target_is_windows(target) || target_profile(target).arch is .Xtensa { ensure_rt_decl(mut out, sym, sj.longjmp_decl) }
+    if target_is_windows(target) || target is .XtensaEsp32S3 | .Riscv32Esp32P4 { ensure_rt_decl(mut out, sym, sj.longjmp_decl) }
     sym
 }
 

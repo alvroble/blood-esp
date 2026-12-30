@@ -622,9 +622,13 @@ test "the ESP-IDF runtime is the native one over newlib, with an aligned heap" {
         for f in ["@blood_last_trap_code()", "@blood_last_trap_msg()", "@__wrap_malloc(i32 %n)", "@__wrap_calloc(i32 %count, i32 %size)", "@__wrap_realloc(ptr %old, i32 %n)", "@__multi3("] { assert ir.contains(f) }
         assert ir.contains("call i32 @posix_memalign(ptr %slot, i32 16, i32 %n)")
         let xtensa = target is LlvmTarget.XtensaEsp32S3
-        // newlib's `setjmp` spills every register window on Xtensa; the runtime's own does not.
-        assert target_setjmp_abi(target).setjmp_sym == (if xtensa { "__blood_setjmp" } else { "setjmp" })
-        assert ir.contains("module asm \"__blood_longjmp:\"") == xtensa && ir.contains("call void @__blood_longjmp(ptr %jp, i32 1)") == xtensa
+        // newlib's `setjmp` spills every register window on Xtensa, and pins the task to its core
+        // where there is an FPU; the runtime's own does neither.
+        let own = !(target is LlvmTarget.Riscv32Esp32C3)
+        assert target_setjmp_abi(target).setjmp_sym == (if own { "__blood_setjmp" } else { "setjmp" })
+        assert ir.contains("module asm \"__blood_longjmp:\"") == own && ir.contains("call void @__blood_longjmp(ptr %jp, i32 1)") == own
+        assert ir.contains("module asm \"call xTaskGetCoreID\"") == (target is LlvmTarget.Riscv32Esp32P4)
+        assert ir.contains("declare void @__blood_longjmp(ptr, i32) noreturn nounwind") == own
         assert ir.contains("define private ") != xtensa
         assert ir.contains("\"frame-pointer\"=\"none\"") == xtensa
     }
