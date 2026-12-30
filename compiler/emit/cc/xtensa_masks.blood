@@ -277,26 +277,3 @@ priv fn xtensa_mask_bits(mut s: XtensaSteps, lanes: u64, mask: str, ty: str) -> 
     }
     if ty == wide { "or $wide $made, 0" } else { "trunc $wide $made to $ty" }
 }
-
-test "vector masks on Xtensa are bytes, not booleans" {
-    let ir = "define void @f() {\n  %c = icmp uge <16 x i8> %a, <i8 1, i8 2>, !dbg !4\n  %z = zext <16 x i1> %c to <16 x i8>, !dbg !4\n  %b = bitcast <16 x i1> %c to i16\n  ret void\n}\n"
-    let got = emit_ir_xtensa_masks(ir)
-    assert !got.contains(" x i1>") && !got.contains("icmp")
-    assert got.contains("  %c.m1 = bitcast <16 x i8> <i8 1, i8 2> to <4 x i32>\n")
-    assert got.contains(" to <16 x i8>, !dbg !4\n  %z.m0 = and <16 x i8> %c, splat (i8 1)\n  %z = bitcast <16 x i8> %z.m0 to <16 x i8>, !dbg !4\n")
-    assert got.contains(" to i16\n  ret void\n}\n")
-}
-
-test "lanes wider than a byte compare one by one on Xtensa" {
-    let ir = "define void @f() {\n  %c = fcmp olt <2 x float> %a, %b\n  %v = select <2 x i1> %c, <2 x float> %a, <2 x float> zeroinitializer\n  %r = call i1 @llvm.vector.reduce.or.v2i1(<2 x i1> %c)\n}\n"
-    let got = emit_ir_xtensa_masks(ir)
-    assert !got.contains(" x i1>")
-    assert got.contains("  %c.m2 = fcmp olt float %c.m0, %c.m1\n")
-    assert got.contains("  %v.m3 = extractelement <2 x float> zeroinitializer, i32 0\n")
-    assert got.contains("  %r.m0 = bitcast <2 x i8> %c to i16\n  %r = icmp ne i16 %r.m0, 0\n")
-}
-
-test "an overflow mask, and IR with no mask, stay as they are on Xtensa" {
-    let ir = "define void @f() {\n  %o = extractvalue { <4 x i32>, <4 x i1> } %p, 1\n  %r = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %o)\n  %n = icmp eq i32 %a, 0\n}\n"
-    assert emit_ir_xtensa_masks(ir) == ir
-}

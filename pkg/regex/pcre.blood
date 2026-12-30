@@ -263,7 +263,7 @@ pub fn Parsed.allows_line_mode(parsed: Parsed, crlf: bool) -> bool {
             .AtEnd | .AtStart | .LineStart | .LineEnd | .Not { .. } => return false,
             .Sym { set } => {
                 let s: Set = parsed.sets.get(set)
-                if pcre_raw_set_holds(s, 10) || (crlf && pcre_raw_set_holds(s, 13)) {
+                if pat_holds(s, 10) || (crlf && pat_holds(s, 13)) {
                     return false
                 }
             },
@@ -281,6 +281,10 @@ pub struct PcreOptions {
     pub dot_all: bool = false,
     pub crlf: bool = false,
     pub need_captures: bool = true,
+    /// Read bare script properties (such as `\p{Greek}`) as `Script_Extensions` (PCRE2) when
+    /// `true`, or `Script` (Oniguruma/jq) when `false`. Explicit `sc=` and `scx=` prefixes are
+    /// unaffected.
+    pub script_extensions: bool = true,
 }
 
 /// Compile `pattern` with default flags (`case_insensitive = false`, `multi_line = false`, `dot_all = false`).
@@ -296,6 +300,7 @@ pub fn compile_pcre_with(pattern: str, opts: PcreOptions) -> PcreMatcher fails {
     let p: Parser = pat_parser(pattern, true)
     p.budget = BudgetMode.Runtime
     p.pcre_mode = true
+    p.script_extensions = opts.script_extensions
     p.flags.icase = opts.case_insensitive
     p.flags.multiline = opts.multi_line
     p.flags.dotall = opts.dot_all
@@ -538,11 +543,11 @@ pub fn PcreMatcher.count_all(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool)
     pcre_count(m, hay, drop_eof_after_nl, mut sc)
 }
 
-priv fn pcre_find_continue(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> Option<Span> {
+priv fn pcre_find_continue(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch, mut ist: PcreInnerState) -> Option<Span> {
     if at > hay.len { return .None }
     if m.anchored && at > 0 { return .None }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear_state(m, hay, at, mut ist)
         if out is .OverBudget {
             pcre_mark_budget_hit(mut sc)
             return .None
@@ -551,15 +556,16 @@ priv fn pcre_find_continue(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScrat
         return .None
     }
     if !pcre_next_attempt(mut sc) { return .None }
-    if pcre_search_with_budget(m, hay, at, mut sc) { pcre_cap_span(sc, 0) } else { .None }
+    if pcre_search_with_budget_state(m, hay, at, mut sc, mut ist) { pcre_cap_span(sc, 0) } else { .None }
 }
 
 priv fn pcre_count(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool, mut sc: PcreScratch) -> u64 {
     pcre_clear_budget(mut sc, hay.len, m.ops.len())
+    let ist: PcreInnerState = pcre_inner_state_new()
     let count: u64 = 0
     let pos: u64 = 0
     let last_end: Option<u64> = .None
-    while pcre_find_continue(m, hay, pos, mut sc) is .Some(sp) {
+    while pcre_find_continue(m, hay, pos, mut sc, mut ist) is .Some(sp) {
         if sp.lo < sp.hi {
             count += 1
             last_end = .Some(sp.hi)

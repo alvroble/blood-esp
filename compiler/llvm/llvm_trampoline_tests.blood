@@ -329,7 +329,7 @@ test "a trampoline checks mut slices and %sret for overlap, traps a length or po
         let full: str = ""
         push_unit_typedefs(mut full, m, mut memo, [3u32], [], [])?
         full.push("$DECL_TLS_ADDR\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
-        full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
+        full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global [512 x i8] zeroinitializer, align 16\n")
         full.push("${memo_blame_symbol(m, memo, 1)?} = private constant [2 x i8] c\"f\\00\"\n")
         let seen: Vec<str> = []
         for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" { full.push(s.text) } } }
@@ -402,7 +402,7 @@ test "a C slice its closure reads as view str refuses without the UTF-8 validato
 
 
 /// A thin `view T` capture lends C the `T` behind the pointer the entry loaded into `%cv`, so its
-/// overlap region is `sizeof(T)` at `%cv`, never the 8-byte view at the env word `%cw` (CP3 §1.1).
+/// overlap region is `sizeof(T)` at `%cv`, never the 8-byte view at the env word `%cw`.
 test "a thin view capture's overlap region is the viewed record at its loaded pointer" {
     let m = empty_module()
     m.refs = [tlayout(0xD1)]
@@ -456,7 +456,7 @@ test "a C callback's lone slice traps a bool byte past 1, a length whose bytes o
         let cc = ir_judge_cc()
         assert cc != ""
         let full: str = "$DECL_TLS_ADDR\n$DECL_UMUL_OVF_I64\n$DECL_UADD_OVF_I64\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n"
-        full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global { i64, [63 x i64] } { i64 ${std.rt.TLS_FLAG_EXT_512}, [63 x i64] zeroinitializer }, align 16\n")
+        full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global [512 x i8] zeroinitializer, align 16\n")
         for d in [1u32, 2u32] { full.push("${memo_blame_symbol(m, memo, d)?} = private constant [2 x i8] c\"f\\00\"\n") }
         let seen: Vec<str> = []
         for s in traps.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" { full.push(s.text) } } }
@@ -556,7 +556,7 @@ test "over-aligned narrow SysV64 struct return and param cover only the register
         let memo = emit_memo(m)
         let t = Tramp { allocas: "", site_fn: "probe", target: LlvmTarget.X86_64Linux }
         let body: str = ""
-        let ret = tramp_c_struct_ret(mut body, mut t, m, mut memo, LlvmTarget.X86_64Linux, 0, "%vp")?
+        let ret = tramp_c_struct_ret(mut body, mut t, m, mut memo, 0, "%vp")?
         assert ret is .Some
         assert t.allocas.contains("%rpair = alloca ${pair.1}, align 16")
         assert body.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 16 %rpair, ptr nonnull align 16 %vp, i64 ${pair.2}, i1 false)")
@@ -984,21 +984,20 @@ test "callback trampolines isolate TLS_CONT_STATE across all modes and targets, 
         let traps = trap_table()
         let ir = ltf_tramp_ir(m, mut memo, mut traps, target, unit_flags(), 10, ltf_cb_bare(), RtMode.Library)?
         assert ir.contains("  %cb_csave = alloca i64, align 8\n")
-        assert !ir.contains("%cb_csnode") && !ir.contains("cb_csn_do:")
+        assert !ir.contains("%cb_csnode") && !ir.contains("%cb_csn_hp")
         let off = std.rt.TLS_CONT_STATE
-        let seed = ltf_pos(ir, "  store volatile i64 0, ptr %cb_csave, align 8\n")
-        let sv_do = ltf_pos(ir, "cs_sv_do:\n")
-        let sv_p = ltf_pos(ir, "%css_p = getelementptr i8, ptr %css_tp, i64 ${off}")
+        let sv_p = ltf_pos(ir, "%css_p = getelementptr inbounds i8, ptr %css_tp, i64 ${off}")
+        let sv_st = ltf_pos(ir, "  store volatile i64 %css_cur, ptr %cb_csave, align 8\n")
         let clr = ltf_pos(ir, "store i64 0, ptr %css_p, align 8\n")
         let saved = ltf_pos(ir, "cbc_saved:\n")
         let call = ltf_pos(ir, "call fastcc i64 ")
-        assert seed < sv_do && sv_do < sv_p && sv_p < clr && clr < saved && saved < call
+        assert sv_p < sv_st && sv_st < clr && clr < saved && saved < call && call < ir.len()
         let pop = ltf_pos(ir, "  store ptr %cb_jp_back_ret, ptr %cb_jp_tp_ret, align 8\n")
-        let r_do = ltf_pos(ir, "cbr_do:\n")
+        let r_tp = ltf_pos(ir, "%cbr_tp = ")
         let r_st = ltf_pos(ir, "store i64 %cbr_sv, ptr %cbr_p, align 8\n")
         let r_done = ltf_pos(ir, "cbr_done:\n")
         let ret = ltf_pos(ir, "  ret i64 ")
-        assert pop < r_do && r_do < r_st && r_st < r_done && r_done < ret && ret < ir.len
+        assert pop < r_tp && r_tp < r_st && r_st < r_done && r_done < ret && ret < ir.len()
         if uses_arena { assert ltf_pos(ir, "cb_ret:\n") < pop }
         let has_tls = for r in traps.sites { if r.key == "@__blood_rt_tls" { break true } } else { false }
         assert has_tls
@@ -1016,18 +1015,17 @@ test "callback trampolines isolate TLS_CONT_STATE across all modes and targets, 
             assert ir.contains("  %cb_uwnode = alloca [4 x ptr], align 8\n")
             assert ir.contains("  %cb_csnode = alloca { [4 x ptr], i64 }, align 8\n")
             let saved = ltf_pos(ir, "cbc_saved:\n")
-            let uw_do = ltf_pos(ir, "cb_uwm_do:\n")
+            let uw_tp = ltf_pos(ir, "%cb_uwm_tp = ")
             let uw_push = ltf_pos(ir, "  store ptr %cb_uwnode, ptr %cb_uw_hp, align 8\n")
             let cs_in = ltf_pos(ir, "  %cb_csn_in = load ptr, ptr %cb_csn_hp, align 8\n")
-            let cs_do = ltf_pos(ir, "cb_csn_do:\n")
             let cs_push = ltf_pos(ir, "  store ptr %cb_csnode, ptr %cb_csn_hp, align 8\n")
             let call = ltf_pos(ir, "call fastcc i64 ")
-            assert saved < uw_do && uw_do < uw_push && uw_push < cs_in && cs_in < cs_do && cs_do < cs_push && cs_push < call
+            assert saved < uw_tp && uw_tp < uw_push && uw_push < cs_in && cs_in < cs_push && cs_push < call
             let pop = ltf_pos(ir, "  store ptr %cb_uw_in, ptr %cb_uw_hp, align 8\n")
-            let r_do = ltf_pos(ir, "cbr_do:\n")
+            let r_tp = ltf_pos(ir, "%cbr_tp = ")
             let r_done = ltf_pos(ir, "cbr_done:\n")
             if uses_arena { assert ltf_pos(ir, "cb_ret:\n") < pop }
-            assert call < pop && pop < r_do && r_do < r_done
+            assert call < pop && pop < r_tp && r_tp < r_done && r_done < ir.len()
             assert std.text.count(ir, "  store ptr %cb_uw_in, ptr %cb_uw_hp, align 8\n") == 1
             assert !ir.contains("store ptr %cb_csn_in, ptr %cb_csn_hp")
             let has_ctx = for r in traps.sites { if r.key == "@__blood_ctx_restore_head" { break true } } else { false }
@@ -1059,10 +1057,10 @@ test "callback trampolines isolate TLS_CONT_STATE across all modes and targets, 
     let eh_call = ltf_pos(ir_eh, "invoke fastcc i64 ")
     assert eh_saved < eh_enter && eh_enter < eh_push && eh_push < eh_cs && eh_cs < eh_call
     let eh_leave = ltf_pos(ir_eh, "  store ptr %cb_ctx_in, ptr %cb_ctx_hp, align 8\n  call void @__blood_export_leave(ptr %cb_xframe)\n")
-    let eh_r_do = ltf_pos(ir_eh, "cbr_do:\n")
-    assert eh_call < eh_leave && eh_leave < eh_r_do
+    let eh_r_tp = ltf_pos(ir_eh, "%cbr_tp = ")
+    assert eh_call < eh_leave && eh_leave < eh_r_tp && eh_r_tp < ir_eh.len()
     let eh_pad = ir_eh[ltf_pos(ir_eh, "cb_eh_cleanup:\n")..].clone()
-    assert !eh_pad.contains("cbec_do:") && !eh_pad.contains("cber_do:")
+    assert !eh_pad.contains("cbec_st:") && !eh_pad.contains("cber_st:")
 
     // Darwin Library embeds_eh with an adopted arena clears TLS_CONT_STATE before the arena exit
     // and restores it before resume, and keeps the EH sentinel linked through arena teardown.
@@ -1078,13 +1076,13 @@ test "callback trampolines isolate TLS_CONT_STATE across all modes and targets, 
     let l_ret = ltf_pos(ir_l, "cb_ret:\n")
     let l_pop = ltf_pos(ir_l, "  store ptr %cb_ctx_in, ptr %cb_ctx_hp, align 8\n  call void @__blood_export_leave(ptr %cb_xframe)\n")
     let l_jmp = ltf_pos(ir_l, "  store ptr %cb_jp_back_ret, ptr %cb_jp_tp_ret, align 8\n")
-    let l_r_do = ltf_pos(ir_l, "cbr_do:\n")
-    assert l_ret < l_pop && l_pop < l_jmp && l_jmp < l_r_do
+    let l_r_tp = ltf_pos(ir_l, "%cbr_tp = ")
+    assert l_ret < l_pop && l_pop < l_jmp && l_jmp < l_r_tp && l_r_tp < ir_l.len()
     let l_pad = ir_l[ltf_pos(ir_l, "cb_eh_cleanup:\n")..].clone()
-    let l_clear = ltf_pos(l_pad, "cbec_do:\n")
+    let l_clear = ltf_pos(l_pad, "cbec_st:\n")
     let l_ar = ltf_pos(l_pad, "cb_eh_arena_out:")
     let l_jp = ltf_pos(l_pad, "store ptr %cb_jp_back_eh, ptr %cb_jp_tp_eh, align 8\n")
-    let l_restore = ltf_pos(l_pad, "cber_do:\n")
+    let l_restore = ltf_pos(l_pad, "cber_st:\n")
     let l_resume = ltf_pos(l_pad, "cber_done:\n  resume { ptr, i32 } %cb_lp\n")
     assert l_clear < l_ar && l_ar < l_jp && l_jp < l_restore && l_restore < l_resume && l_resume < l_pad.len
 
@@ -1102,19 +1100,19 @@ test "callback trampolines isolate TLS_CONT_STATE across all modes and targets, 
         let r_done = ltf_pos(ir, "cbr_done:\n")
         let abort = ltf_pos(ir, "cb_abort:\n")
         let ab_jmp = ltf_pos(ir, "  store ptr %cb_jp_back_abort, ptr %cb_jp_tp_abort, align 8\n")
-        let a_do = ltf_pos(ir, "cba_do:\n")
+        let a_tp = ltf_pos(ir, "%cba_tp = ")
         let a_st = ltf_pos(ir, "store i64 %cba_sv, ptr %cba_p, align 8\n")
         let a_done = ltf_pos(ir, "cba_done:\n")
         let a_ret = ltf_pos(ir, "  ret i32 0\n")
         let abort_pre = ltf_pos(ir, "cb_abort_pre:\n")
         let pre_jmp = ltf_pos(ir, "  store ptr %cb_jp_back_abpre, ptr %cb_jp_tp_abpre, align 8\n")
-        assert r_done < abort && abort < ab_jmp && ab_jmp < a_do && a_do < a_st && a_st < a_done && a_done < a_ret && a_ret < abort_pre && abort_pre < pre_jmp && pre_jmp < ir.len
+        assert r_done < abort && abort < ab_jmp && ab_jmp < a_tp && a_tp < a_st && a_st < a_done && a_done < a_ret && a_ret < abort_pre && abort_pre < pre_jmp && pre_jmp < ir.len()
         if uses_arena { assert ltf_pos(ir, "cb_abort_ret:\n") < ab_jmp && ltf_pos(ir, "cb_abpre_ret:\n") < pre_jmp }
         let abort_block = ir[abort..abort_pre].clone()
         let pre_block = ir[abort_pre..].clone()
         assert abort_block.contains("store i64 %cba_sv, ptr %cba_p, align 8\n")
         assert pre_block.contains("  ret i32 0\n")
-        assert !pre_block.contains("%cb_csave") && !pre_block.contains("cba_do:") && !pre_block.contains("%cb_uw_in") && !pre_block.contains("%cb_ctx_in")
+        assert !pre_block.contains("%cb_csave") && !pre_block.contains("cba_st:") && !pre_block.contains("%cb_uw_in") && !pre_block.contains("%cb_ctx_in")
     }
 
     let ms = ltf_cb_module()
@@ -1193,15 +1191,15 @@ test "a Program or Resident callback trampoline isolates TLS_CONT_STATE with its
         let ir = ltf_tramp_ir(m, mut memo, mut traps, target, unit_flags(), 10, ltf_cb_bare(), mode)?
         let off = std.rt.TLS_CONT_STATE
         let saved = ltf_pos(ir, "cbc_saved:\n")
-        let sv_do = ltf_pos(ir, "cs_sv_do:\n")
-        let sv_p = ltf_pos(ir, "%css_p = getelementptr i8, ptr %css_tp, i64 ${off}")
+        let sv_p = ltf_pos(ir, "%css_p = getelementptr inbounds i8, ptr %css_tp, i64 ${off}")
+        let sv_clr = ltf_pos(ir, "cs_sv_clr:\n")
         let call = ltf_pos(ir, "call fastcc i64 ")
         let cb_ret = ltf_pos(ir, "cb_ret:\n")
-        let r_do = ltf_pos(ir, "cbr_do:\n")
+        let r_tp = ltf_pos(ir, "%cbr_tp = ")
         let r_st = ltf_pos(ir, "store i64 %cbr_sv, ptr %cbr_p, align 8\n")
         let r_done = ltf_pos(ir, "cbr_done:\n")
-        assert sv_do < sv_p && sv_p < saved && saved < call && call < cb_ret && cb_ret < r_do && r_do < r_st && r_st < r_done
-        assert !ir.contains("%cb_csnode") && !ir.contains("%cb_uwnode") && !ir.contains("cb_csn_do:") && !ir.contains("cb_uwm_do:")
+        assert sv_p < sv_clr && sv_clr < saved && saved < call && call < cb_ret && cb_ret < r_tp && r_tp < r_st && r_st < r_done && r_done < ir.len()
+        assert !ir.contains("%cb_csnode") && !ir.contains("%cb_uwnode") && !ir.contains("%cb_csn_hp") && !ir.contains("%cb_uwm_tp")
         let decl: str = for r in traps.sites { if r.key == "@__blood_rt_tls" { break r.text.clone() } } else { "" }
         assert decl.contains("@__blood_rt_tls = external dso_local") && decl.contains("thread_local") && decl.contains("[512 x i8]")
     }
@@ -1222,14 +1220,14 @@ test "a Wasm callback trampoline isolates TLS_CONT_STATE with its 32-bit GEP and
         let traps = trap_table()
         let ir = ltf_tramp_ir(m, mut memo, mut traps, wt, unit_flags(), 10, ltf_cb_bare(), mode)?
         let off = std.rt.TLS_CONT_STATE
-        assert ir.contains("  %cb_csave = alloca i64, align 8\n") && ir.contains("cs_sv_do:\n") && ir.contains("cbc_saved:\n") && ir.contains("cbr_do:\n") && ir.contains("cbr_done:\n")
-        assert ir.contains("%css_p = getelementptr i8, ptr %css_tp, i32 ${off}") && ir.contains("%cbr_p = getelementptr i8, ptr %cbr_tp, i32 ${off}")
-        assert ir.contains("@__blood_rt_tls") && !ir.contains("%cb_csnode") && !ir.contains("%cb_uwnode") && !ir.contains("cb_csn_do:") && !ir.contains("cb_uwm_do:")
+        assert ir.contains("  %cb_csave = alloca i64, align 8\n") && ir.contains("cs_sv_clr:\n") && ir.contains("cbc_saved:\n") && ir.contains("cbr_st:\n") && ir.contains("cbr_done:\n")
+        assert ir.contains("%css_p = getelementptr inbounds i8, ptr %css_tp, i32 ${off}") && ir.contains("%cbr_p = getelementptr inbounds i8, ptr %cbr_tp, i32 ${off}")
+        assert ir.contains("@__blood_rt_tls") && !ir.contains("%cb_csnode") && !ir.contains("%cb_uwnode") && !ir.contains("%cb_csn_hp") && !ir.contains("%cb_uwm_tp")
         let has_tls = for r in traps.sites { if r.key == "@__blood_rt_tls" { break true } } else { false }
         assert has_tls
         let decl: str = for r in traps.sites { if r.key == "@__blood_rt_tls" { break r.text.clone() } } else { "" }
         assert decl == rt_cell_global_for(mode, wt, RtSingleton.Tls)
-        assert decl.contains(if mode is RtMode.Shared { "[256 x i8]" } else { "[512 x i8]" })
+        assert decl.contains("[512 x i8]")
     }
 }
 
@@ -1351,4 +1349,248 @@ test "trampoline_for validates fails return_type and inline-vs-nominal enum pari
     assert r_eh_fail != "" && rows_eh_fail.len() == 0 && tls_eh_fail.len() == 0
     let (r_eh_ok, rows_eh_ok, _, tls_eh_ok) = ltt_tls_run(m_eh, LlvmTarget.Aarch64MacOs, RtMode.HostExport, cb)
     assert r_eh_ok == "" && rows_eh_ok.len() == 2 && tls_eh_ok.len() == 2 && tls_eh_ok[0] == rows_eh_ok[0].key && tls_eh_ok[1] == "@__blood_arena_wm"
+}
+
+test "tramp_reg_alloca zeroes 24B tagged_word_triple padding and skips WordPair for padded enums" {
+    let m: BirModule = empty_module()
+    for k in 0u64..6u64 { m.refs.push(tlayout(0x9A0 + k)) }
+    // 0: u8, 1: u32, 2: u64, 3: C16 (def 0), 4: Pad8 (def 1), 5: U4 (def 2),
+    // 6: Option<C16> (24B, def 3), 7: Option<Pad8> (12B, def 4), 8: Option<U4> (8B, def 5)
+    m.types = [
+        ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U32), ty_scalar(BirScalar.U64),
+        ty_struct(0), ty_struct(1), ty_struct(2),
+        ty_enum(3), ty_enum(4), ty_enum(5),
+    ]
+    let c_repr = BirRepr.C { nopad: false }
+    m.structs = [
+        BirStructDef {
+            def: 0, fields: fields([("a", 2), ("b", 2)]), field_ranges: no_ranges(), repr: c_repr,
+        },
+        BirStructDef {
+            def: 1, fields: fields([("a", 1), ("b", 0)]), field_ranges: no_ranges(), repr: c_repr,
+        },
+        BirStructDef {
+            def: 2, fields: fields([("a", 0), ("b", 1)]),
+            field_ranges: no_ranges(), repr: BirRepr.Union,
+        },
+    ]
+    m.struct_order = [0, 1, 2]
+    for (d, fty) in [(3u32, 3u32), (4u32, 4u32), (5u32, 5u32)] {
+        let vs: Vec<BirVariantDef> = [
+            variant("None", [], no_ranges()),
+            variant("Some", fields([("v", fty)]), no_ranges()),
+        ]
+        m.enums.push(BirEnumDef { def: d, variants: vs, group: [] })
+        m.enum_order.push(d)
+    }
+    let m64 = emit_memo_for(m, LlvmTarget.X86_64Linux)
+    let tr = Tramp { allocas: "", site_fn: "cb", target: LlvmTarget.X86_64Linux }
+    let (t24, a24) = tramp_reg_alloca(mut tr, m, mut m64, "%pa0", 6u32)?
+    assert t24 == WORD_TRIPLE_TY && a24 == 8u64 && tr.frame_bytes == 24u64
+    let tb: str = ""
+    let traps = trap_table()
+    tramp_nullable_ptr_param(mut tb, mut tr, mut traps, m, mut m64, 6u32, 0u64, t24, a24)?
+    assert tb.contains("  store { i64, i64, i64 } zeroinitializer, ptr %pa0, align 8\n")
+    let pa24 = param_abi(m, mut m64.abi, 6u32, ParamConvention.Move)
+    assert trampoline_ptr(mut tb, pa24, 0u64, "%pa0")? == "{ i64, i64, i64 } %pv0"
+
+    // 12B padded Option<Pad8> and 8B Option<U4> stay LargeAggregate (no { i64, i64 } load).
+    for (ty, def, sz, j) in [(7u32, 4u32, 12u64, 1u64), (8u32, 5u32, 8u64, 2u64)] {
+        assert enum_abi_kind(m, mut m64.abi, def) is .Some(.LargeAggregate { .. })
+        assert return_abi(m, mut m64.abi, ty) is RetAbi.Sret
+        let pa = param_abi(m, mut m64.abi, ty, ParamConvention.Move)
+        assert pa is ParamAbi.AggregateByMovePtr
+        let (pt, pal) = tramp_reg_alloca(mut tr, m, mut m64, "%pa$j", ty)?
+        assert pt.starts_with("%E_") && pal == 4u64
+        assert type_size_align(m, mut m64.abi, ty).size == sz
+        let arg = trampoline_ptr(mut tb, pa, j, "%pa$j")?
+        assert arg.starts_with("ptr ") && !arg.contains("{ i64, i64 }")
+    }
+    // On 32-bit, the 24B enum is not tagged_word_triple and stays in its %E_ cell.
+    let m32 = emit_memo_for(m, LlvmTarget.Wasm32Unknown)
+    let tr32 = Tramp { allocas: "", site_fn: "cb", target: LlvmTarget.Wasm32Unknown }
+    let (t32, _) = tramp_reg_alloca(mut tr32, m, mut m32, "%pa0", 6u32)?
+    assert t32.starts_with("%E_") && tr32.frame_bytes == 24u64
+
+    // Nullable 24B enum handle Option<H> (H = single-variant u64 enum, 16B) zeroes via the same
+    // padding-free WORD_TRIPLE_TY carrier in tramp_handle_param before the 3-word load.
+    let (_, _, hmemo, hm) = ffi_site_ctx(2)
+    let htr = Tramp { allocas: "", site_fn: "cb", target: LlvmTarget.X86_64Linux }
+    let (ht, ha) = tramp_reg_alloca(mut htr, hm, mut hmemo, "%pa0", 2u32)?
+    assert ht == WORD_TRIPLE_TY && ha == 8u64 && htr.frame_bytes == 24u64
+    let hb: str = ""
+    let htraps = trap_table()
+    tramp_handle_param(mut hb, htr, mut htraps, hm, mut hmemo, 2u32, true, 0u64)?
+    let hpa = param_abi(hm, mut hmemo.abi, 2u32, ParamConvention.Move)
+    assert trampoline_ptr(mut hb, hpa, 0u64, "%pa0")? == "{ i64, i64, i64 } %pv0"
+    let z_at = std.text.find(hb, "  store { i64, i64, i64 } zeroinitializer, ptr %pa0, align 8\n")
+        ?? hb.len
+    let l_at = std.text.find(hb, "  %pv0 = load { i64, i64, i64 }, ptr %pa0, align 1\n") ?? hb.len
+    assert z_at < l_at && l_at < hb.len && !hb.contains("store %E_")
+    let hm32 = emit_memo_for(hm, LlvmTarget.Wasm32Unknown)
+    let htr32 = Tramp { allocas: "", site_fn: "cb", target: LlvmTarget.Wasm32Unknown }
+    let hb32: str = ""
+    tramp_handle_param(mut hb32, htr32, mut htraps, hm, mut hm32, 2u32, true, 0u64)?
+    assert hb32.contains("  store %E_") && !hb32.contains(WORD_TRIPLE_TY)
+}
+
+/// Emits a one-parameter callback trampoline for `fn_def` with parameter `cp` on `target`.
+priv fn tp_words_cb_ir(m: BirModule, target: LlvmTarget, fn_def: u32, cp: CParam) -> str fails { BodyGap } {
+    let memo = emit_memo_for(m, target)
+    begin_tracking(mut memo, target)
+    let traps = trap_table()
+    let cb = CCallback { params: [cp], ret: CRet.Void, target: Option.Some(fn_def), captures: 0 }
+    let ir: str = ""
+    trampoline_ir(mut ir, m, mut memo, mut traps, target, unit_flags(), fn_def, cb)?
+    ir
+}
+
+test "trampoline_cell_ptr loads AbiValue.Words via push_abi_load and rejects undersized cells" {
+    // Types: 0 Unit, 1 u8, 2 u32, 3 f32, 4 S3 (3B), 5 SPad (8B, 3B pad), 6 S12 (12B),
+    // 7 SF12 (12B f32x3), 8 S20 (20B byval), 9 S8 (8B dense), 10 E2 (2B tagged enum).
+    let m = empty_module()
+    m.refs = [tlayout(0xA1), tlayout(0xA2), tlayout(0xA3), tlayout(0xA4), tlayout(0xA5), tlayout(0xA6), tlayout(0xA7)]
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Enum { def: 6 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("a", 1u32), ("b", 1u32), ("c", 1u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 1, fields: fields([("a", 1u32), ("b", 2u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 2, fields: fields([("a", 2u32), ("b", 2u32), ("c", 2u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 3, fields: fields([("a", 3u32), ("b", 3u32), ("c", 3u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 4, fields: fields([("a", 2u32), ("b", 2u32), ("c", 2u32), ("d", 2u32), ("e", 2u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 5, fields: fields([("a", 2u32), ("b", 2u32)]), field_ranges: no_ranges() },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5]
+    m.enums = [BirEnumDef {
+        def: 6,
+        variants: [
+            BirVariantDef { name: "A", fields: [], field_ranges: [] },
+            BirVariantDef { name: "B", fields: [BirField { name: "v", ty: 1 }], field_ranges: [Option.None] },
+        ],
+        group: [],
+    }]
+    m.enum_order = [6]
+    let base_fn = sample_wire_or_empty().module.functions[0].function.clone()
+    for i in 0u32..7u32 {
+        let fd = 7u32 + i
+        let ty = 4u32 + i
+        m.refs.push(tcallee((0xB0u32 + i).to_u64()))
+        let f = base_fn.clone()
+        f.def = fd
+        f.return_type = 0
+        f.params = [BirParam { name: "x", slot: 0, ty, convention: ParamConvention.Move }]
+        f.slots = [BirSlot { id: 0, name: "x", ty, kind: BirSlotKind.ParamSink }]
+        m.functions.push(BirFunctionEntry { def: fd, function: f })
+    }
+
+    let lx = LlvmTarget.X86_64Linux
+    let ir3 = tp_words_cb_ir(m, lx, 7, CParam.StructVal { def: 0 })?
+    assert !ir3.contains("load { i64 }") && ir3.contains("%pv0.w0.c0 = load i16, ptr %pa0, align 1")
+    assert ir3.contains("%pv0.w0.c2 = load i8, ptr %pv0.w0.p2, align 1") && ir3.contains("{ i64 } %pv0")
+
+    let ir_pad = tp_words_cb_ir(m, lx, 8, CParam.StructVal { def: 1 })?
+    assert !ir_pad.contains("load { i64 }") && !ir_pad.contains("load i64, ptr %pa0")
+    assert ir_pad.contains("= load i32, ptr ") && ir_pad.contains("= load i8, ptr ") && ir_pad.contains("{ i64 } %pv0")
+
+    let ir12 = tp_words_cb_ir(m, lx, 9, CParam.StructVal { def: 2 })?
+    assert !ir12.contains("load { i64, i64 }") && ir12.contains("%pv0.w0 = load i64, ptr %pa0, align 4")
+    assert ir12.contains("%pv0.w1.c0 = load i32, ptr %pv0.w1.p0, align 4") && ir12.contains("{ i64, i64 } %pv0")
+
+    // On Win64 a 12-byte record arrives in caller memory (%p0), not a local staging slot.
+    let ir12_win = tp_words_cb_ir(m, LlvmTarget.X86_64Windows, 9, CParam.StructVal { def: 2 })?
+    assert !ir12_win.contains("load { i64, i64 }") && ir12_win.contains("%pv0.w0 = load i64, ptr %p0, align 4")
+    assert ir12_win.contains("%pv0.w1.c0 = load i32, ptr %pv0.w1.p0, align 4")
+
+    let ir_f12 = tp_words_cb_ir(m, lx, 10, CParam.StructVal { def: 3 })?
+    assert !ir_f12.contains("load { <2 x float>, <2 x float> }")
+    assert ir_f12.contains("%pv0.w0 = load <2 x float>, ptr %pa0, align 4")
+    assert ir_f12.contains("%pv0.w1.f = load float, ptr %pv0.w1.p, align 4")
+
+    // 20-byte SysV64 byval record reads 8 + 8 + 4 bytes from %p0, not a 24-byte triple.
+    let ir20 = tp_words_cb_ir(m, lx, 11, CParam.StructVal { def: 4 })?
+    assert !ir20.contains("load { i64, i64, i64 }") && ir20.contains("%pv0.w0 = load i64, ptr %p0, align 4")
+    assert ir20.contains("%pv0.w1 = load i64, ptr %pv0.w1.p, align 4")
+    assert ir20.contains("%pv0.w2.c0 = load i32, ptr %pv0.w2.p0, align 4")
+
+    // Dense 8-byte record keeps a single direct carrier load.
+    let ir8 = tp_words_cb_ir(m, lx, 12, CParam.StructVal { def: 5 })?
+    assert ir8.contains("%pv0 = load { i64 }, ptr %pa0, align 4")
+
+    // 2-byte tagged enum (tagged_word_single) reads 2 bytes instead of 8.
+    let ir_e2 = tp_words_cb_ir(m, lx, 13, CParam.StructVal { def: 6 })?
+    assert !ir_e2.contains("load { i64 }") && ir_e2.contains("%pv0.w0.c0 = load i16, ptr %pa0, align 1")
+
+    // Non-null StructPtr and @export StructPtr helper share the same bounded load.
+    let ir_sp = tp_words_cb_ir(m, lx, 9, CParam.StructPtr { writable: false, nullable: false })?
+    assert !ir_sp.contains("load { i64, i64 }") && ir_sp.contains("%pv0.w1.c0 = load i32, ptr %pv0.w1.p0, align 4")
+    let em = emit_memo_for(m, lx)
+    begin_tracking(mut em, lx)
+    let pa3 = param_abi(m, mut em.abi, 4u32, ParamConvention.Move)
+    let pa12 = param_abi(m, mut em.abi, 6u32, ParamConvention.Move)
+    let e = Emit { memo: em, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let et = Tramp { allocas: "", site_fn: "ex", target: lx }
+    let eout: str = ""
+    let earg = export_marshal_struct_ptr_arg(m, mut e, 4u32, pa3, 0u64, TypeLayout { size: 3, align: 1 }, .ReadOnly, mut eout, mut et)?
+    assert earg == "{ i64 } %pv0" && !eout.contains("load { i64 }") && eout.contains("load i16, ptr %p0, align 1")
+
+    // Direct cell-size, ABI-width, word-count, invalid type index, and zero-sized checks.
+    let cb: str = ""
+    let ct = Tramp { allocas: "", site_fn: "cb", target: lx }
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa3, 4u32, 0u64, "%p", 2u64, 1u64)?; false } catch { BodyGap { reason } => reason.contains("smaller than layout") })
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa3, 4u32, 0u64, "%p", 0u64, 1u64)?; false } catch { BodyGap { reason } => reason.contains("smaller than layout") })
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa12, 6u32, 0u64, "%p", 11u64, 4u64)?; false } catch { BodyGap { reason } => reason.contains("smaller than layout") })
+    let pa_u64 = ParamAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa_u64, 1u32, 0u64, "%p", 1u64, 1u64)?; false } catch { BodyGap { reason } => reason.contains("smaller than ABI value") })
+    let pa_w0 = ParamAbi.Scalar { value: AbiValue.Words { lanes: [] } }
+    let pa_w4 = ParamAbi.Scalar { value: AbiValue.Words { lanes: Vec.filled(4, WordClass.Int) } }
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa_w0, 4u32, 0u64, "%p", 3u64, 1u64)?; false } catch { BodyGap { reason } => reason.contains("unsupported ABI word count") })
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa_w4, 4u32, 0u64, "%p", 32u64, 8u64)?; false } catch { BodyGap { reason } => reason.contains("unsupported ABI word count") })
+    assert (try { let _ = trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa3, 999u32, 0u64, "%p", 8u64, 1u64)?; false } catch { BodyGap { .. } => true })
+    let pa_unit = param_abi(m, mut e.memo.abi, 0u32, ParamConvention.Move)
+    assert trampoline_cell_ptr(mut cb, mut ct, m, mut e.memo.abi, pa_unit, 0u32, 0u64, "%p", 0u64, 1u64)? == "i8 0"
+    assert cb == ""
+
+    // Coerced scalar parameter stages in one zeroed { i64, i64 } slot with no duplicate %pa0.
+    let st = Tramp { allocas: "", site_fn: "sc", target: lx }
+    let sb: str = ""
+    assert tramp_scalar_param(mut sb, mut st, ParamAbi.Coerced, BirScalar.U8, 0u64)? == "{ i64, i64 } %pv0"
+    assert st.allocas == "  %pa0 = alloca { i64, i64 }, align 8\n"
+    assert sb.contains("store { i64, i64 } zeroinitializer, ptr %pa0, align 8\n  store i8 %p0, ptr %pa0, align 8\n")
+
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let jm = emit_memo_for(m, lx)
+        begin_tracking(mut jm, lx)
+        let jt = trap_table()
+        let body: str = ""
+        let decls: str = ""
+        for i in 0u32..7u32 {
+            let fd = 7u32 + i
+            let cb_i = CCallback { params: [CParam.StructVal { def: i }], ret: CRet.Void, target: Option.Some(fd), captures: 0 }
+            trampoline_ir(mut body, m, mut jm, mut jt, lx, unit_flags(), fd, cb_i)?
+            let sig = llvm_signature(for_function(m, mut jm.abi, m.functions[i.to_u64()].function))
+            decls.push("${memo_blame_symbol(m, jm, fd)?} = private constant [2 x i8] c\"f\\00\"\n")
+            decls.push("declare fastcc ${sig.ret} ${memo_fn_symbol(m, jm, fd)?}(${c_join(sig.params)}) #0\n")
+        }
+        let full: str = ""
+        push_unit_typedefs(mut full, m, mut jm, [4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32], [], [])?
+        full.push("$DECL_TLS_ADDR\ndeclare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+        full.push("@__blood_rt_tls = dso_local thread_local(initialexec) global [512 x i8] zeroinitializer, align 16\n")
+        let seen: Vec<str> = []
+        for s in jt.sites { if !seen.contains(s.key) { seen.push(s.key.clone()); if s.key != "@__blood_rt_tls" { full.push(s.text) } } }
+        full.push(decls); full.push(body); full.push(UNIT_ATTRS)
+        ir_judge(cc, "tramp_words_cell", full)?
+    } }
 }

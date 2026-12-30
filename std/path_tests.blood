@@ -644,6 +644,42 @@ test "Windows containment refuses both spellings of the current-drive root" {
     assert std.path.is_under_in(win, "\\base\\child", "/base")
 }
 
+test "Windows containment accepts bare drive-relative bases without a separator" {
+    let win = std.path.PathFlavor.Windows
+    assert std.path.is_under_in(win, "C:foo", "C:")
+    assert std.path.is_under_in(win, "C:foo\\bar", "C:")
+    assert std.path.is_under_in(win, "C:foo/bar", "C:")
+    assert std.path.is_under_in(win, "c:foo", "C:")
+    assert std.path.is_under_in(win, "C:foo", "c:")
+    assert std.path.is_under_in(win, "C:foo\\", "C:")
+    assert std.path.is_under_in(win, std.path.join_in(win, "C:", "foo"), "C:")
+    // Textual-only contract: does not resolve `.` or `..`, matching `C:a` bases.
+    assert std.path.is_under_in(win, "C:..", "C:")
+    assert std.path.is_under_in(win, "C:..\\foo", "C:")
+    assert std.path.is_under_in(win, "C:.", "C:")
+    assert std.path.is_under_in(win, "C:foo\\..\\bar", "C:")
+    // Self, different prefix kind, different drive, and non-bare drive-relative boundaries.
+    assert !std.path.is_under_in(win, "C:", "C:")
+    assert !std.path.is_under_in(win, "c:", "C:")
+    assert !std.path.is_under_in(win, "C:\\foo", "C:")
+    assert !std.path.is_under_in(win, "C:/foo", "C:")
+    assert !std.path.is_under_in(win, "C:\\", "C:")
+    assert !std.path.is_under_in(win, "C:/", "C:")
+    assert !std.path.is_under_in(win, "C:foo", "C:\\")
+    assert !std.path.is_under_in(win, "C:foo", "C:/")
+    assert !std.path.is_under_in(win, "D:foo", "C:")
+    assert !std.path.is_under_in(win, "foo", "C:")
+    assert !std.path.is_under_in(win, "\\foo", "C:")
+    assert !std.path.is_under_in(win, "\\\\?\\C:\\foo", "C:")
+    assert !std.path.is_under_in(win, "\\\\?\\C:foo", "C:")
+    assert !std.path.is_under_in(win, "C:foo", "C:f")
+    assert !std.path.is_under_in(win, "C:foo", "C:f\\")
+    assert std.path.is_under_in(win, "C:f\\x", "C:f")
+    assert std.path.is_under_in(win, "C:f\\x", "C:f\\")
+    assert !std.path.is_under_in(win, "C:f\\", "C:f")
+    assert !std.path.is_under_in(win, "1:foo", "1:")
+}
+
 test "POSIX is_under_in trims trailing separators on dir while preserving root and rejecting self" {
     let px: std.path.PathFlavor = std.path.PathFlavor.Posix
 
@@ -1231,4 +1267,64 @@ test "DOS device UNC paths parse as Device roots covering server and share" {
     assert wp3.kind is std.path.WinPrefixKind.Device
     assert wp3.root_end == p3.len() && wp3.prefix_end == 17u64
     assert_win_mkdir_root(p3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_is_normalized_no_alloc(p: str) -> bool {
+    std.path.is_normalized(p)
+}
+
+test "is_normalized matches normalize(p) == p across scalar, SWAR, and SIMD lengths" {
+    let cases: [str; 31] = [
+        "", ".", "..", "../..", "../a", "..//a", "../.", "./a", "...", ".a",
+        "/", "//", "/.", "/..", "/...", "/a", "/a/", "/a//b", "/a/.b", "/a/.", "/a/..",
+        "/1234567", "/12345//", "/12345678901234", "/123456789012/.",
+        "/123456789012345", "/1234567890123456", "/12345678901234//6",
+        "/0123456789abcdef/0123456789abc", "/0123456789abcdef/0123456789abcd",
+        "/0123456789abcdef/0123456789ab/..",
+    ]
+    for p in cases {
+        assert check_is_normalized_no_alloc(p) == (std.path.normalize(p) == p)
+    }
+    assert check_is_normalized_no_alloc("/")
+    assert check_is_normalized_no_alloc("/usr/include/x86_64-linux-gnu/.cache/bits/types.h")
+    assert !check_is_normalized_no_alloc("/usr/include/x86_64-linux-gnu//bits/types.h")
+    assert !check_is_normalized_no_alloc("")
+}
+
+test "anchor_in anchors same-drive Windows DriveRel paths without re-parsing remainders" {
+    let w: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let px: std.path.PathFlavor = std.path.PathFlavor.Posix
+
+    // Same-drive ordinary bases (case-insensitive drive, base case kept, literal remainder).
+    assert std.path.anchor_in(w, r#"C:\dir"#, "c:foo") == r#"C:\dir\foo"#
+    assert std.path.anchor_in(w, r#"C:\dir"#, "C:") == r#"C:\dir"#
+    assert std.path.anchor_in(w, r#"c:\dir"#, "C:") == r#"c:\dir"#
+    assert std.path.anchor_in(w, r#"C:\dir"#, "C:a:stream") == r#"C:\dir\a:stream"#
+    assert std.path.anchor_in(w, r#"C:\dir"#, r#"C:a:\b"#) == r#"C:\dir\a:\b"#
+    assert std.path.anchor_in(w, r#"C:\dir"#, "D:foo") == "D:foo"
+    assert std.path.anchor_in(w, r#"C:\dir"#, "") == r#"C:\dir"#
+    assert std.path.anchor_in(w, r#"C:\dir\very-long-segment-name"#, "c:another-long-name") == r#"C:\dir\very-long-segment-name\another-long-name"#
+
+    // Drive-relative bases.
+    assert std.path.anchor_in(w, "C:", "c:foo") == "C:foo"
+    assert std.path.anchor_in(w, "C:", "c:") == "C:"
+    assert std.path.anchor_in(w, "C:sub", "c:foo") == r#"C:sub\foo"#
+    assert std.path.anchor_in(w, "C:sub/", "c:foo") == "C:sub/foo"
+
+    // Complete VerbatimDrive bases stay verbatim with literal remainders; bare \\?\C: and device
+    // bases stay unanchored.
+    assert std.path.anchor_in(w, r#"\\?\C:\dir"#, "c:foo") == r#"\\?\C:\dir\foo"#
+    assert std.path.anchor_in(w, r#"\\?\C:\dir"#, "c:foo/bar") == r#"\\?\C:\dir\foo/bar"#
+    assert std.path.anchor_in(w, r#"\\?\C:\dir"#, "C:") == r#"\\?\C:\dir"#
+    assert std.path.anchor_in(w, r#"\\?\C:\a/"#, "c:foo") == r#"\\?\C:\a/\foo"#
+    assert std.path.anchor_in(w, r#"\\?\C:\"#, "c:foo") == r#"\\?\C:\foo"#
+    assert std.path.anchor_in(w, r#"\\?\C:"#, "c:foo") == "c:foo"
+    assert std.path.anchor_in(w, r#"\\?\C:"#, "C:") == "C:"
+    assert std.path.anchor_in(w, r#"\\.\C:\dir"#, "C:foo") == "C:foo"
+
+    // Empty base, non-DriveRel delegation, and POSIX.
+    assert std.path.anchor_in(w, "", "C:foo") == "C:foo"
+    assert std.path.anchor_in(w, r#"C:\dir"#, r#"\root"#) == r#"C:\root"#
+    assert std.path.anchor_in(px, "/a", "C:foo") == "/a/C:foo"
 }

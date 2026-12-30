@@ -604,13 +604,13 @@ test "Strict: a pattern consumes the place its `move` names; over a value that s
 }
 
 /// The suspicion W1B-1 left open: a store through a local `mut` view would keep its `Deref` step
-/// in `flow_store_backing`'s suffix and so miss the slots of the place the view was made of.
+/// in `flow_plan_store_backing`'s suffix and so miss the slots of the place the view was made of.
 /// Probed: no such store reaches the ownership pass. `mut T` is not a type a body can write and
 /// the checker forms none, and a field write through a local `view` does not check. The handles
 /// a body can store a view through are a `mut` parameter, a block's `mut` parameter and a
 /// mutable slice, and what each is stored into holds the view. When `mut T` becomes a type one
-/// can write, `flow_store_backing` must drop that leading `Deref` for a lender that is the place
-/// itself, as `flow_lend_held` adds it; the first probe to write then belongs here.
+/// can write, `flow_plan_store_backing` must drop that leading `Deref` for a lender that is the
+/// place itself, as `flow_lend_held` adds it; the first probe to write then belongs here.
 test "Strict: a view stored through a mut parameter, a block's mut parameter or a mutable slice is held by what it was stored into" {
     let h = "struct Holder { v: view u64 }\nfn std.buf_slice<T>(b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic(\"buf_slice\")\nfn std.buf_slice_mut<T>(mut b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic(\"buf_slice_mut\")\n@inline fn each(mut h: Holder, f: |mut Holder| -> u64) -> u64 { f(mut h) }\n"
     // The caller's holder, through the parameter and through a block handed the parameter.
@@ -647,9 +647,15 @@ test "Strict: a view stored through a mut parameter, a block's mut parameter or 
 /// function's callers read a result that never holds the `mut` argument or the captures.
 test "Strict: a closure parameter's `from` keeps a mut argument and the captures out of its result, in the function and in every closure passed for it" {
     let body = "{ let mixed = xor(mut ctx, move h, move part); scale(mut ctx, move mixed) }"
-    assert strict("fn step<C, T>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T from { h, part }, scale: |mut C, move T| -> T from { h, part }) -> T ${body}", ".step")? == "accepted"
+    let keep_body = "{ let mixed = xor(mut ctx, move h, move part); tick(mut ctx); mixed }"
+    // Moving an unbounded callback result into another callback is refused because `T` may hold a
+    // read-only slice; a `view`-only `Holder` or `T: std.Storable` may be moved, and an unbounded
+    // `T` still stays live across a later `mut ctx` call and returns.
+    assert strict("struct Holder { v: view u64 }\nfn step<C>(mut ctx: C, move h: Holder, move part: Holder, xor: |mut C, move Holder, move Holder| -> Holder from { h, part }, scale: |mut C, move Holder| -> Holder from { h, part }) -> Holder ${body}", ".step")? == "accepted"
+    assert strict("namespace std;\ntrait Storable {}\nnamespace p;\nfn step<C, T: std.Storable>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T from { h, part }, scale: |mut C, move T| -> T from { h, part }) -> T ${body}", ".step")? == "accepted"
+    assert strict("fn step<C, T>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T from { h, part }, tick: |mut C| -> ()) -> T ${keep_body}", ".step")? == "accepted"
     // Under Rule 3, unannotated callbacks returning `T` (`!holds_ref`) do not borrow `mut ctx`.
-    assert strict("fn step<C, T>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T, scale: |mut C, move T| -> T) -> T ${body}", ".step")? == "accepted"
+    assert strict("fn step<C, T>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T, tick: |mut C| -> ()) -> T ${keep_body}", ".step")? == "accepted"
     // The body is held to what it wrote: an argument the ceiling leaves out, and a value of its own.
     assert strict("fn step<C, T>(mut ctx: C, move h: T, move part: T, xor: |mut C, move T, move T| -> T from { h }) -> T { xor(mut ctx, move h, move part) }", ".step")? == "view_escapes"
     assert strict("fn step<C, T>(mut ctx: C, move h: T, xor: |mut C, move T| -> T from {}) -> T { xor(mut ctx, move h) }", ".step")? == "view_escapes"
@@ -657,7 +663,7 @@ test "Strict: a closure parameter's `from` keeps a mut argument and the captures
     assert strict("struct Holder { v: view u64 }\nfn t(f: |Holder| -> Holder from { x }, move x: Holder) -> u64 { let n: u64 = 4; let h = Holder { v: n }; let r = f(h); 1u64 }", ".t")? == "accepted"
     assert strict("struct Holder { v: view u64 }\nfn t(f: |move Holder| -> Holder from { x }, move x: Holder, y: view u64) -> view u64 { let r = f(move x); y }", ".t")? == "accepted"
     // Naming the parameter lent to change does not bring it back: no closure may hold one.
-    assert strict("fn step<C, T>(mut ctx: C, move h: T, xor: |mut C, move T| -> T from { ctx, h }, scale: |mut C, move T| -> T from { ctx, h }) -> T { let m = xor(mut ctx, move h); scale(mut ctx, move m) }", ".step")? == "accepted"
+    assert strict("struct Holder { v: view u64 }\nfn step<C>(mut ctx: C, move h: Holder, xor: |mut C, move Holder| -> Holder from { ctx, h }, scale: |mut C, move Holder| -> Holder from { ctx, h }) -> Holder { let m = xor(mut ctx, move h); scale(mut ctx, move m) }", ".step")? == "accepted"
 
     // The closures passed for it. `pick_own` names the closure parameter itself, so its result
     // may hold what the closure captured; `open` writes no ceiling and promises nothing.
@@ -714,7 +720,9 @@ test "Strict: a closure parameter's `from` keeps a viewed argument out of its re
     let pre = "struct Holder { v: view u64 }\nfn map1<T, U>(xs: buf<T>, f: |T| -> U from { f }) -> buf<U> { let out: buf<U> = std.buf_new<U>(); ${walk}\nfn ap<T, U>(f: |T| -> U from { f }, x: T) -> U { f(x) }\nfn apo<T, U>(f: |T| -> U, x: T) -> U { f(x) }\n"
     assert strict(pre, ".map1")? == "accepted"
     assert strict("struct Holder { v: view u64 }\nfn map1o<T, U>(xs: buf<T>, f: |T| -> U) -> buf<U> { let out: buf<U> = std.buf_new<U>(); ${walk}", ".map1o")? == "accepted"
-    assert strict("fn fold1<T, U>(xs: buf<T>, move init: U, f: |move U, T| -> U from { init, f }) -> U { let acc: U = init; let i: u64 = 0; while i < std.buf_len<T>(xs) { acc = f(move acc, std.buf_get<T>(xs, i)); i = i + 1 }; acc }", ".fold1")? == "accepted"
+    assert strict("namespace std;\ntrait Storable {}\nnamespace p;\nfn fold1<T, U: std.Storable>(xs: buf<T>, move init: U, f: |move U, T| -> U from { init, f }) -> U { let acc: U = init; let i: u64 = 0; while i < std.buf_len<T>(xs) { acc = f(move acc, std.buf_get<T>(xs, i)); i = i + 1 }; acc }", ".fold1")? == "accepted"
+    assert strict("struct Holder { v: view u64 }\nfn fold1<T>(xs: buf<T>, move init: Holder, f: |move Holder, T| -> Holder from { init, f }) -> Holder { let acc: Holder = init; let i: u64 = 0; while i < std.buf_len<T>(xs) { acc = f(move acc, std.buf_get<T>(xs, i)); i = i + 1 }; acc }", ".fold1")? == "accepted"
+    assert strict("fn fold1<T, U>(xs: buf<T>, move init: U, f: |U, T| -> U from { init, f }) -> U { let acc: U = init; let i: u64 = 0; while i < std.buf_len<T>(xs) { acc = f(acc, std.buf_get<T>(xs, i)); i = i + 1 }; acc }", ".fold1")? == "accepted"
     // The closures passed for it: a viewed argument never comes back, whole or as a view of its
     // text; handing it back as an owned `str` moves a parameter it only reads.
     assert strict("${pre}fn t(xs: buf<Holder>) -> buf<Holder> { map1<Holder, Holder>(xs, |h: Holder| -> Holder { h }) }", ".t")? == "view_escapes"
@@ -942,7 +950,7 @@ test "Pain #136 soundness: linear fields, partial takes, unopened linear enums, 
                 let fill_id = blood.push_id(mut forged_cfg.ops, blood.cfg.Op.Fill { dst: dst_pl, src: src_tmp })
                 let new_ops = forged_cfg.blocks.rows[bi].ops.clone()
                 new_ops.push(fill_id)
-                blood.put(mut forged_cfg.blocks, blood.Ordinal.of<blood.cfg.BlockId>(bi), blood.cfg.Block { ops: new_ops, ..forged_cfg.blocks.rows[bi] })?
+                blood.put(mut forged_cfg.blocks, blood.Ordinal.of<blood.cfg.BlockId>(bi), blood.cfg.Block { ops: new_ops, ..forged_cfg.blocks.rows[bi].clone() })?
                 patched = true
                 break
             }
@@ -1256,4 +1264,69 @@ test "Strict: diverging struct-update base cannot poison PlaceIndex to bypass li
     assert strict("${hdr}fn leak_linear(mut w: WrapUpd, flag: bool, move new_lin: LinUpd) -> u64 { if flag { let _ = PairUpd { a: 1u64, ..w.arr[return drop_lin_upd(move new_lin)] } }; w.lin = move new_lin; 0u64 }", ".leak_linear")? == "linear_not_consumed"
     assert strict("${hdr}fn leak_linear_gap(mut w: WrapUpd, flag: bool, move new_lin: LinUpd) -> u64 { let x: u64 = 1u64; if flag { let _ = PairUpd { a: x, ..w.arr[return drop_lin_upd(move new_lin)] } }; w.lin = move new_lin; 0u64 }", ".leak_linear_gap")? == "linear_not_consumed"
     assert strict("${hdr}fn ok_diverging(w: WrapUpd, flag: bool, move new_lin: LinUpd) -> u64 { let x: u64 = 1u64; if flag { let _ = PairUpd { a: x, ..w.arr[return drop_lin_upd(move new_lin)] } }; w.lin.id + drop_lin_upd(move new_lin) }", ".ok_diverging")? == "accepted"
+}
+
+test "Strict: owned demand propagates into join arms instead of silently copying (#2791)" {
+    let hdr = "struct BoxV { v: std.Vec<u64> }\nfn take_v(move v: std.Vec<u64>) -> u64 { v.len() }\nfn bump_cur(mut c: Cursor) { c.at = 1 }\n"
+
+    // Rejected: mutating a binding from if / match / ?? / loop / nested if moves the arms.
+    assert strict("${hdr}fn f() -> u64 { let a = std.Vec.new<u64>(); let c = a; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a } else { b }; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a } else { b }; c.push(1); b.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { move a } else { b }; c.push(1); b.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = match left { true => a, false => b }; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = match left { true => a, false => b }; c.push(1); b.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f() -> u64 { let a = std.Vec.new<u64>(); let none: std.Option<std.Vec<u64>> = .None; let c = none ?? a; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f() -> u64 { let a = std.Vec.new<u64>(); let c = loop { break a }; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(x: bool, y: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let d = std.Vec.new<u64>(); let c = if x { if y { a } else { b } } else { d }; c.push(1); a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let c = if left { std.Vec.new<u64>() } else { a }; c.push(1); a.len() }", ".f")? == "use_after_move"
+
+    // Rejected: move call, struct Make, and mut-used affine bit-struct propagate into join arms.
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); take_v(if left { a } else { b }) + a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); take_v(move if left { a } else { b }) + a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let bx = BoxV { v: if left { a } else { b } }; bx.v.len() + a.len() }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool, move a: Cursor, move b: Cursor) -> u64 { eat(if left { a } else { b }) + a.at }", ".f")? == "use_after_move"
+    assert strict("${hdr}fn f(left: bool, move a: Cursor, move b: Cursor) -> u64 { let c = if left { a } else { b }; bump_cur(mut c); a.at }", ".f")? == "use_after_move"
+
+    // Read-only parameter parity: an all-read-only join rejects `moved_read_param`. When a
+    // copyable, non-linear, non-`holds_ref` read-only param joins an owned arm such as
+    // `if left { Vec.new() } else { a }`, `mode_retain_join_fills` currently promotes it to
+    // `Release.Copy` via `ValMode.Lent`; the mixed `== "accepted"` control reflects that current
+    // copy behavior, not a permanence guarantee.
+    assert strict("${hdr}fn f(a: std.Vec<u64>) -> u64 { let c = a; c.push(1); c.len() }", ".f")? == "moved_read_param"
+    assert strict("${hdr}fn f(left: bool, a: std.Vec<u64>, b: std.Vec<u64>) -> u64 { let c = if left { a } else { b }; c.push(1); c.len() }", ".f")? == "moved_read_param"
+    let mix_a = "fn f(left: bool, a: std.Vec<u64>) -> u64 { "
+    let mix_b = "let c = if left { std.Vec.new<u64>() } else { a }; c.push(1); c.len() + a.len() }"
+    assert strict("${hdr}${mix_a}${mix_b}", ".f")? == "accepted"
+
+    // Accepted controls: no post-use, read-only join, explicit `.clone()`, Copy types, and BIR
+    // ownership verification.
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a } else { b }; c.push(1); c.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { move a } else { b }; c.push(1); c.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = match left { true => a, false => b }; c.push(1); c.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f() -> u64 { let a = std.Vec.new<u64>(); let none: std.Option<std.Vec<u64>> = .None; let c = none ?? a; c.push(1); c.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f() -> u64 { let a = std.Vec.new<u64>(); let c = loop { break a }; c.push(1); c.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a } else { b }; c.len() + a.len() + b.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let c = if left { std.Vec.new<u64>() } else { a }; c.len() + a.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a.clone() } else { b.clone() }; c.push(1); c.len() + a.len() }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool, move a: Cursor, move b: Cursor) -> u64 { let c = if left { a } else { b }; peek(c) + a.at + b.at }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool, move a: Cursor, move b: Cursor) -> u64 { let c = if left { a } else { b }; bump_cur(mut c); c.at }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool, a: Id, b: Id) -> u32 { let c = if left { a } else { b }; idv(c) + a.raw }", ".f")? == "accepted"
+    assert strict("${hdr}fn f(left: bool, a: u64, b: u64) -> u64 { let c = if left { a } else { b }; c = c + 1; c + a }", ".f")? == "accepted"
+    let ok_if = compile_probe("${STRICT_STD}${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = if left { a } else { b }; c.push(1); c.len() }", ".f")?
+    assert ok_if.verdict == "accepted"
+    let _ = gate_run_body(move ok_if)?
+    let ok_match = compile_probe("${STRICT_STD}${hdr}fn f(left: bool) -> u64 { let a = std.Vec.new<u64>(); let b = std.Vec.new<u64>(); let c = match left { true => a, false => b }; c.push(1); c.len() }", ".f")?
+    assert ok_match.verdict == "accepted"
+    let _ = gate_run_body(move ok_match)?
+    let coal_a = "fn f() -> u64 { let a = std.Vec.new<u64>(); "
+    let coal_b = "let o: std.Option<std.Vec<u64>> = .None; let c = o ?? a; c.push(1); c.len() }"
+    let ok_coal = compile_probe("${STRICT_STD}${hdr}${coal_a}${coal_b}", ".f")?
+    assert ok_coal.verdict == "accepted"
+    let _ = gate_run_body(move ok_coal)?
+    let lp_a = "fn f() -> u64 { let a = std.Vec.new<u64>(); "
+    let lp_b = "let c = loop { break a }; c.push(1); c.len() }"
+    let ok_loop = compile_probe("${STRICT_STD}${hdr}${lp_a}${lp_b}", ".f")?
+    assert ok_loop.verdict == "accepted"
+    let _ = gate_run_body(move ok_loop)?
 }

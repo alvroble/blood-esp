@@ -1,783 +1,516 @@
-/// Cycle-witness, overflow-classification, and differential tests for Bellman-Ford.
 namespace graph
 
-priv fn bf_di_i64(n: u64, edges: [(u32, u32, i64)]) -> DiGraph<(), i64> fails { Error } {
-    let g: DiGraph<(), i64> = DiGraph.with_capacity<(), i64>(n, edges.len)
-    for _ in 0u64..n {
-        let _ = g.add_node(())?
+@budget(max_heap_allocs: 0)
+priv fn guard_di(g: DiGraph<u64, i64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_i64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_df(g: DiGraph<u64, f64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_f64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_ui(g: UnGraph<u64, i64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_i64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_uf(g: UnGraph<u64, f64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_f64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_ci(g: CsrDiGraph<u64, i64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_i64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_cf(g: CsrDiGraph<u64, f64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_f64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_vi(g: CsrUnGraph<u64, i64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_i64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guard_vf(g: CsrUnGraph<u64, f64>, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try g.bellman_ford_f64(v)) is .Err(err) && err == bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exact_guard<G: WeightedAdj<f64>>(g: G, v: NodeId, bad: Error) needs { std.test.Asserts } {
+    assert (try bellman_ford_exact_f64(g, v)) is .Err(err) && err == bad
+}
+
+priv fn invalid_start(size: u64, index: u64) needs { std.test.Asserts } fails { Error } {
+    let v = n(index)
+    let bad = invalid_node(index, size)
+    let di = directed<i64>(size, [])?
+    let ui = undirected<i64>(size, [])?
+    let df = directed<f64>(size, [])?
+    let uf = undirected<f64>(size, [])?
+    let dc = df.to_csr()
+    let uc = uf.to_csr()
+    guard_di(di, v, bad)
+    guard_ui(ui, v, bad)
+    guard_ci(di.to_csr(), v, bad)
+    guard_vi(ui.to_csr(), v, bad)
+    guard_df(df, v, bad)
+    guard_uf(uf, v, bad)
+    guard_cf(dc, v, bad)
+    guard_vf(uc, v, bad)
+    exact_guard(digraph_weighted_out(df), v, bad)
+    exact_guard(ungraph_weighted(uf), v, bad)
+    exact_guard(csr_digraph_weighted(dc), v, bad)
+    exact_guard(csr_ungraph_weighted(uc), v, bad)
+}
+
+test "Invalid Bellman-Ford sources fail before allocation" {
+    invalid_start(0, 0)?
+    invalid_start(0, MAX_NODES)?
+    invalid_start(3, 3)?
+    invalid_start(3, 8)?
+    invalid_start(3, MAX_NODES)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_signed_access(sp: ShortestPathsI64) needs { std.test.Asserts } {
+    assert sp.start() == n(2)
+    assert sp.reached_count() == 2
+    assert sp.is_reachable(n(3))
+    assert sp.distance(n(3)) is .Some(7)
+    assert sp.predecessor(n(3)) is .Some(p) && p == n(2)
+    assert sp.predecessor(n(2)) is .None
+    for v in [n(0), n(4)] {
+        assert !sp.is_reachable(v)
+        assert sp.distance(v) is .None
+        assert sp.predecessor(v) is .None
     }
-    let i: u64 = edges.len
-    while i > 0u64 {
-        i = i - 1u64
-        let (u, v, w): (u32, u32, i64) = edges[i]
-        let _ = g.add_edge(NodeId { raw: u }, NodeId { raw: v }, w)?
-    }
-    g
 }
 
-priv fn bf_di_f64(n: u64, edges: [(u32, u32, f64)]) -> DiGraph<(), f64> fails { Error } {
-    let g: DiGraph<(), f64> = DiGraph.with_capacity<(), f64>(n, edges.len)
-    for _ in 0u64..n {
-        let _ = g.add_node(())?
-    }
-    let i: u64 = edges.len
-    while i > 0u64 {
-        i = i - 1u64
-        let (u, v, w): (u32, u32, f64) = edges[i]
-        let _ = g.add_edge(NodeId { raw: u }, NodeId { raw: v }, w)?
-    }
-    g
-}
-
-priv fn bf_un_i64(n: u64, edges: [(u32, u32, i64)]) -> UnGraph<(), i64> fails { Error } {
-    let g: UnGraph<(), i64> = UnGraph.with_capacity<(), i64>(n, edges.len)
-    for _ in 0u64..n {
-        let _ = g.add_node(())?
-    }
-    let i: u64 = edges.len
-    while i > 0u64 {
-        i = i - 1u64
-        let (u, v, w): (u32, u32, i64) = edges[i]
-        let _ = g.add_edge(NodeId { raw: u }, NodeId { raw: v }, w)?
-    }
-    g
-}
-
-priv fn bf_un_f64(n: u64, edges: [(u32, u32, f64)]) -> UnGraph<(), f64> fails { Error } {
-    let g: UnGraph<(), f64> = UnGraph.with_capacity<(), f64>(n, edges.len)
-    for _ in 0u64..n {
-        let _ = g.add_node(())?
-    }
-    let i: u64 = edges.len
-    while i > 0u64 {
-        i = i - 1u64
-        let (u, v, w): (u32, u32, f64) = edges[i]
-        let _ = g.add_edge(NodeId { raw: u }, NodeId { raw: v }, w)?
-    }
-    g
-}
-
-priv fn bf_expect_neg_range<T>(r: Result<T, Error>, lo: u32, hi: u32) {
-    match r {
-        .Err(Error.NegativeCycle { node }) => {
-            assert node.raw >= lo
-            assert node.raw <= hi
-        },
-        _ => assert false,
+@budget(max_heap_allocs: 0)
+priv fn check_float_access(sp: ShortestPathsF64) needs { std.test.Asserts } {
+    assert sp.start() == n(2)
+    assert sp.reached_count() == 2
+    assert sp.is_reachable(n(3))
+    assert sp.distance(n(3)) is .Some(x) && x == 1.5
+    assert sp.predecessor(n(3)) is .Some(p) && p == n(2)
+    assert sp.predecessor(n(2)) is .None
+    for v in [n(0), n(4)] {
+        assert !sp.is_reachable(v)
+        assert sp.distance(v) is .None
+        assert sp.predecessor(v) is .None
     }
 }
 
-priv fn bf_expect_overflow<T>(r: Result<T, Error>) {
-    match r {
-        .Err(Error.DistanceOverflow {}) => {},
-        _ => assert false,
+priv fn finite_component<G: WeightedAdj<f64>>(g: G, bad: Error)
+    needs { std.test.Asserts } fails { Error } {
+    assert (try bellman_ford_exact_f64(g, n(0))) is .Err(err) && err == bad
+    check_float_access(bellman_ford_exact_f64(g, n(2))?)
+}
+
+test "Bellman-Ford validates only reachable floating weights" {
+    let signed = directed<i64>(4, [(2, 3, 7)])?
+    check_signed_access(signed.bellman_ford_i64(n(2))?)
+    for x in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+        let d = directed<f64>(4, [(0, 1, x), (2, 3, 1.5)])?
+        let u = undirected<f64>(4, [(0, 1, x), (2, 3, 1.5)])?
+        let dc = d.to_csr()
+        let uc = u.to_csr()
+        let bad = Error.NonFiniteWeight { edge: e(0) }
+        assert (try d.bellman_ford_f64(n(0))) is .Err(err) && err == bad
+        assert (try dc.bellman_ford_f64(n(0))) is .Err(err) && err == bad
+        assert (try u.bellman_ford_f64(n(0))) is .Err(err) && err == bad
+        assert (try uc.bellman_ford_f64(n(0))) is .Err(err) && err == bad
+        check_float_access(d.bellman_ford_f64(n(2))?)
+        check_float_access(dc.bellman_ford_f64(n(2))?)
+        check_float_access(u.bellman_ford_f64(n(2))?)
+        check_float_access(uc.bellman_ford_f64(n(2))?)
+        finite_component(digraph_weighted_out(d), bad)?
+        finite_component(csr_digraph_weighted(dc), bad)?
+        finite_component(ungraph_weighted(u), bad)?
+        finite_component(csr_ungraph_weighted(uc), bad)?
     }
 }
 
-priv fn bf_directed_neg_i64(n: u64, edges: [(u32, u32, i64)], lo: u32, hi: u32) fails { Error } {
-    let g: DiGraph<(), i64> = bf_di_i64(n, edges)?
-    let csr: CsrDiGraph<(), i64> = g.to_csr()
-    bf_expect_neg_range<ShortestPathsI64>(try g.bellman_ford_i64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsI64>(try csr.bellman_ford_i64(nid(0u64)), lo, hi)
+priv fn integral_floats(edges: [(u64, u64, i64)]) -> Vec<(u64, u64, f64)> {
+    let out: Vec<(u64, u64, f64)> = []
+    for (a, b, w) in edges { out.push((a, b, w.to_f64())) }
+    out
 }
 
-priv fn bf_directed_neg_f64(n: u64, edges: [(u32, u32, f64)], lo: u32, hi: u32) fails { Error } {
-    let g: DiGraph<(), f64> = bf_di_f64(n, edges)?
-    let csr: CsrDiGraph<(), f64> = g.to_csr()
-    bf_expect_neg_range<ShortestPathsF64>(try g.bellman_ford_f64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsF64>(try csr.bellman_ford_f64(nid(0u64)), lo, hi)
+@budget(max_heap_allocs: 0)
+priv fn frontier_i64(p: ShortestPathsI64) needs { std.test.Asserts } {
+    assert p.reached_count() == 6
+    assert p.distance(n(1)) is .Some(15)
+    assert p.distance(n(64)) is .Some(15)
+    assert p.distance(n(129)) is .Some(22)
+    assert p.predecessor(n(65)) is .Some(v) && v == n(129)
 }
 
-priv fn bf_directed_overflow_i64(n: u64, edges: [(u32, u32, i64)]) fails { Error } {
-    let g: DiGraph<(), i64> = bf_di_i64(n, edges)?
-    let csr: CsrDiGraph<(), i64> = g.to_csr()
-    bf_expect_overflow<ShortestPathsI64>(try g.bellman_ford_i64(nid(0u64)))
-    bf_expect_overflow<ShortestPathsI64>(try csr.bellman_ford_i64(nid(0u64)))
+@budget(max_heap_allocs: 0)
+priv fn frontier_f64(p: ShortestPathsF64) needs { std.test.Asserts } {
+    assert p.reached_count() == 6
+    assert p.distance(n(1)) is .Some(x) && x == 15.0
+    assert p.distance(n(64)) is .Some(x) && x == 15.0
+    assert p.distance(n(129)) is .Some(x) && x == 22.0
+    assert p.predecessor(n(65)) is .Some(v) && v == n(129)
 }
 
-priv fn bf_directed_overflow_f64(n: u64, edges: [(u32, u32, f64)]) fails { Error } {
-    let g: DiGraph<(), f64> = bf_di_f64(n, edges)?
-    let csr: CsrDiGraph<(), f64> = g.to_csr()
-    bf_expect_overflow<ShortestPathsF64>(try g.bellman_ford_f64(nid(0u64)))
-    bf_expect_overflow<ShortestPathsF64>(try csr.bellman_ford_f64(nid(0u64)))
+priv fn signed_cycle(size: u64, edges: [(u64, u64, i64)], low: u64, high: u64)
+    needs { std.test.Asserts } fails { Error } {
+    let d = directed<i64>(size, edges)?
+    let f = directed<f64>(size, integral_floats(edges))?
+    witness(try d.bellman_ford_i64(n(0)), low, high)
+    witness(try d.to_csr().bellman_ford_i64(n(0)), low, high)
+    witness(try f.bellman_ford_f64(n(0)), low, high)
+    witness(try f.to_csr().bellman_ford_f64(n(0)), low, high)
+    exact_cycle(f, low, high)
 }
 
-priv fn bf_undirected_neg_i64(n: u64, edges: [(u32, u32, i64)], lo: u32, hi: u32) fails { Error } {
-    let g: UnGraph<(), i64> = bf_un_i64(n, edges)?
-    let csr: CsrUnGraph<(), i64> = g.to_csr()
-    bf_expect_neg_range<ShortestPathsI64>(try g.bellman_ford_i64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsI64>(try csr.bellman_ford_i64(nid(0u64)), lo, hi)
+test "Bellman-Ford crosses active words in both directions" {
+    let edges: [(u64, u64, i64); 6] = [
+        (0, 63, 10), (63, 64, 5), (64, 129, 7), (129, 65, -4), (65, 1, -3), (0, 1, 100),
+    ]
+    let d = directed<i64>(130, edges)?
+    let f = directed<f64>(130, integral_floats(edges))?
+    frontier_i64(d.bellman_ford_i64(n(0))?)
+    frontier_i64(d.to_csr().bellman_ford_i64(n(0))?)
+    frontier_f64(f.bellman_ford_f64(n(0))?)
+    let fc = f.to_csr()
+    frontier_f64(fc.bellman_ford_f64(n(0))?)
+    frontier_f64(bellman_ford_exact_f64(digraph_weighted_out(f), n(0))?)
+    frontier_f64(bellman_ford_exact_f64(csr_digraph_weighted(fc), n(0))?)
+
+    let chain: [(u64, u64, i64); 3] = [(0, 63, 4), (63, 64, 6), (64, 129, 8)]
+    let u = undirected<i64>(130, chain)?
+    let uf = undirected<f64>(130, integral_floats(chain))?
+    let start = n(129)
+    for p in [u.bellman_ford_i64(start)?, u.to_csr().bellman_ford_i64(start)?] {
+        assert p.reached_count() == 4
+        assert p.distance(n(0)) is .Some(18)
+    }
+    for p in [uf.bellman_ford_f64(start)?, uf.to_csr().bellman_ford_f64(start)?] {
+        assert p.reached_count() == 4
+        assert p.distance(n(0)) is .Some(x) && x == 18.0
+    }
+    signed_cycle(130, [(0, 63, 0), (63, 64, -1), (64, 63, -1)], 63, 64)?
+    signed_cycle(130, [(0, 64, 0), (64, 64, -1)], 64, 64)?
 }
 
-priv fn bf_undirected_neg_f64(n: u64, edges: [(u32, u32, f64)], lo: u32, hi: u32) fails { Error } {
-    let g: UnGraph<(), f64> = bf_un_f64(n, edges)?
-    let csr: CsrUnGraph<(), f64> = g.to_csr()
-    bf_expect_neg_range<ShortestPathsF64>(try g.bellman_ford_f64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsF64>(try csr.bellman_ford_f64(nid(0u64)), lo, hi)
+priv fn undirected_cycle(w: i64, cost: f64) needs { std.test.Asserts } fails { Error } {
+    let u = undirected<i64>(3, [(0, 1, 0), (1, 2, w)])?
+    let f = undirected<f64>(3, [(0, 1, 0.0), (1, 2, cost)])?
+    witness(try u.bellman_ford_i64(n(0)), 1, 2)
+    witness(try u.to_csr().bellman_ford_i64(n(0)), 1, 2)
+    witness(try f.bellman_ford_f64(n(0)), 1, 2)
+    witness(try f.to_csr().bellman_ford_f64(n(0)), 1, 2)
 }
 
-priv fn bf_all_neg_i64(n: u64, edges: [(u32, u32, i64)], lo: u32, hi: u32) fails { Error } {
-    let g: DiGraph<(), i64> = bf_di_i64(n, edges)?
-    let csr: CsrDiGraph<(), i64> = g.to_csr()
-    let ug: UnGraph<(), i64> = bf_un_i64(n, edges)?
-    let ucsr: CsrUnGraph<(), i64> = ug.to_csr()
-    bf_expect_neg_range<ShortestPathsI64>(try g.bellman_ford_i64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsI64>(try csr.bellman_ford_i64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsI64>(try ug.bellman_ford_i64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsI64>(try ucsr.bellman_ford_i64(nid(0u64)), lo, hi)
+test "Negative cycle witnesses exclude downstream sinks" {
+    signed_cycle(1, [(0, 0, -1)], 0, 0)?
+    signed_cycle(4, [(0, 1, 0), (1, 2, -1), (1, 3, 1), (2, 1, -1)], 1, 2)?
+    signed_cycle(6, [(0, 1, 1), (1, 2, 2), (2, 3, 1), (3, 1, -4), (3, 4, 0), (4, 5, 1)], 1, 3)?
+    undirected_cycle(-3, -3.0)?
 }
 
-priv fn bf_all_neg_f64(n: u64, edges: [(u32, u32, f64)], lo: u32, hi: u32) fails { Error } {
-    let g: DiGraph<(), f64> = bf_di_f64(n, edges)?
-    let csr: CsrDiGraph<(), f64> = g.to_csr()
-    let ug: UnGraph<(), f64> = bf_un_f64(n, edges)?
-    let ucsr: CsrUnGraph<(), f64> = ug.to_csr()
-    bf_expect_neg_range<ShortestPathsF64>(try g.bellman_ford_f64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsF64>(try csr.bellman_ford_f64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsF64>(try ug.bellman_ford_f64(nid(0u64)), lo, hi)
-    bf_expect_neg_range<ShortestPathsF64>(try ucsr.bellman_ford_f64(nid(0u64)), lo, hi)
+priv fn signed_overflow(x: i64, y: i64) needs { std.test.Asserts } fails { Error } {
+    let d = directed<i64>(3, [(0, 1, x), (1, 2, y)])?
+    assert (try d.bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
+    assert (try d.to_csr().bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
 }
 
-priv fn bf_reachable(n: u64, edges: [(u32, u32, i64)], start: u32, target: u32) -> bool {
-    let seen_vec: Vec<u8> = Vec.filled<u8>(n, 0u8)
-    let found: bool = false
-    {
-        let seen: [u8] = seen_vec.slice_mut(0u64, n)
-        seen[start.to_u64()] = 1u8
-        for _ in 0u64..n {
-            for i in 0u64..edges.len {
-                let (ua, vb, _): (u32, u32, i64) = edges[i]
-                if seen[ua.to_u64()] != 0u8 {
-                    seen[vb.to_u64()] = 1u8
+priv fn float_overflow(x: f64) needs { std.test.Asserts } fails { Error } {
+    let f = directed<f64>(3, [(0, 1, x), (1, 2, x)])?
+    assert (try f.bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+    assert (try f.to_csr().bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+}
+
+test "Relaxation overflow distinguishes negative cycles from oversized paths" {
+    let large: i64 = 6_000_000_000_000_000_000
+    signed_overflow(large, large)?
+    signed_overflow(-large, -large)?
+    float_overflow(1.0e308)?
+    float_overflow(-1.0e308)?
+    let w: i64 = -4_000_000_000_000_000_000
+    signed_cycle(4, [(0, 1, 0), (1, 2, w), (2, 1, w)], 1, 2)?
+    let half = std.i64.MIN / 2 - 1
+    signed_cycle(3, [(0, 1, 0), (1, 2, half), (2, 1, half)], 1, 2)?
+    let a = -large / 2
+    signed_cycle(4, [(0, 1, -1), (1, 2, a), (2, 1, a), (2, 3, -large)], 1, 2)?
+    let sink = directed<f64>(4, [
+        (0, 1, -1.0), (1, 2, -5.0e307), (2, 1, -5.0e307), (2, 3, -1.0e308),
+    ])?
+    witness(try sink.bellman_ford_f64(n(0)), 1, 2)
+    witness(try sink.to_csr().bellman_ford_f64(n(0)), 1, 2)
+    let early = directed<i64>(3, [(0, 1, -large), (1, 2, -large), (2, 1, -1)])?
+    let ef = directed<f64>(3, [(0, 1, -1.0e308), (1, 2, -1.0e308), (2, 1, -1.0)])?
+    assert (try early.bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
+    assert (try early.to_csr().bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
+    assert (try ef.bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+    assert (try ef.to_csr().bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+    let f = directed<f64>(3, [(0, 1, 0.0), (1, 2, -1.0e308), (2, 1, -1.0e308)])?
+    witness(try f.bellman_ford_f64(n(0)), 1, 2)
+    witness(try f.to_csr().bellman_ford_f64(n(0)), 1, 2)
+    undirected_cycle(half, -1.0e308)?
+    let u = undirected<i64>(3, [(0, 1, large), (1, 2, large)])?
+    let uf = undirected<f64>(3, [(0, 1, 1.0e308), (1, 2, 1.0e308)])?
+    assert (try u.bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
+    assert (try u.to_csr().bellman_ford_i64(n(0))) is .Err(.DistanceOverflow)
+    assert (try uf.bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+    assert (try uf.to_csr().bellman_ford_f64(n(0))) is .Err(.DistanceOverflow)
+}
+
+test "Extreme distances remain reachable through exact boundary sums" {
+    let half = std.i64.MIN / 2
+    let d = directed<i64>(3, [(0, 1, half), (1, 2, half)])?
+    assert d.bellman_ford_i64(n(0))?.distance(n(2)) is .Some(x) && x == std.i64.MIN
+    assert d.to_csr().bellman_ford_i64(n(0))?.distance(n(2)) is .Some(x) && x == std.i64.MIN
+    let c = directed<i64>(3, [(0, 1, std.i64.MAX), (1, 2, std.i64.MIN)])?
+    let p = c.bellman_ford_i64(n(0))?
+    assert p.distance(n(1)) is .Some(x) && x == std.i64.MAX
+    assert p.distance(n(2)) is .Some(x) && x == -1
+    route(p.path_to(n(2)), [0, 1, 2])
+    assert c.to_csr().bellman_ford_i64(n(0))?.distance(n(2)) is .Some(x) && x == -1
+    let f = directed<f64>(3, [(0, 1, std.f64.MAX), (1, 2, std.f64.MIN)])?
+    assert f.bellman_ford_f64(n(0))?.distance(n(2)) is .Some(x) && x == 0.0
+    assert f.to_csr().bellman_ford_f64(n(0))?.distance(n(2)) is .Some(x) && x == 0.0
+}
+
+priv fn signed_paths(p: ShortestPathsI64) needs { std.test.Asserts } {
+    assert p.reached_count() == 4
+    assert p.distance(n(1)) is .Some(x) && x == -1
+    assert p.distance(n(3)) is .Some(4)
+    assert p.distance(n(4)) is .None
+    assert p.path_to(n(5)) is .None
+    route(p.path_to(n(3)), [0, 2, 1, 3])
+}
+
+test "Connecting an unreachable negative cycle changes the signed result" {
+    let d = directed<i64>(6, [
+        (0, 1, 8), (0, 2, 2), (2, 1, -3), (1, 3, 5), (4, 5, -3), (5, 4, 1),
+    ])?
+    signed_paths(d.bellman_ford_i64(n(0))?)
+    signed_paths(d.to_csr().bellman_ford_i64(n(0))?)
+    let _ = d.add_edge(n(3), n(4), 1)?
+    witness(try d.bellman_ford_i64(n(0)), 4, 5)
+    witness(try d.to_csr().bellman_ford_i64(n(0)), 4, 5)
+    undirected_cycle(-1, -1.0)?
+}
+
+test "Bellman-Ford accepts finite paths and rejects negative cycles and overflow" {
+    let u = undirected<f64>(4, [(0, 1, 1.5), (1, 2, 2.5)])?
+    let p = u.bellman_ford_f64(n(0))?
+    assert p.distance(n(2)) is .Some(x) && x == 4.0
+    route(p.path_to(n(2)), [0, 1, 2])
+    let _ = u.add_edge(n(2), n(3), -0.5)?
+    witness(try u.bellman_ford_f64(n(0)), 2, 3)
+    witness(try u.to_csr().bellman_ford_f64(n(0)), 2, 3)
+    signed_overflow(std.i64.MIN, -1)?
+    signed_overflow(std.i64.MAX, 1)?
+    float_overflow(std.f64.MAX)?
+}
+
+priv const UNSEEN: i64 = 1_000_000_000
+
+priv struct SignedOracle {
+    priv root: u64,
+    priv arcs: [(u64, u64, i64)],
+    priv cost: Vec<i64>,
+    priv cyclic: bool,
+}
+
+priv fn oracle(size: u64, arcs: [(u64, u64, i64)], root: u64) -> SignedOracle {
+    let cost = Vec.filled(size, UNSEEN)
+    cost[root] = 0
+    let cyclic = false
+    for pass in 0..size {
+        let changed = false
+        for (a, b, w) in arcs {
+            if cost[a] != UNSEEN && cost[a] + w < cost[b] {
+                cost[b] = cost[a] + w
+                changed = true
+            }
+        }
+        if !changed { break }
+        if pass + 1 == size { cyclic = true }
+    }
+    SignedOracle { root, arcs, cost, cyclic }
+}
+
+/// Check simple cycles on the small graphs only.
+priv fn negative_return(
+    arcs: [(u64, u64, i64)], start: u64, at: u64, used: u64, sum: i64,
+) -> bool {
+    for (a, b, w) in arcs {
+        if a != at { continue }
+        if b == start && sum + w < 0 { return true }
+        let bit: u64 = 1 << b
+        if (used & bit) == 0 && negative_return(arcs, start, b, used | bit, sum + w) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_witness(o: SignedOracle, err: Error) needs { std.test.Asserts } {
+    assert o.cyclic
+    assert err is .NegativeCycle(_)
+    if err is .NegativeCycle(x) {
+        let v = x.index()
+        assert v < o.cost.len()
+        assert o.cost[v] != UNSEEN
+        if o.cost.len() <= 12 {
+            assert negative_return(o.arcs, v, v, 1 << v, 0)
+        } else {
+            // A simple negative cycle must lower its root within n full scans.
+            assert oracle(o.cost.len(), o.arcs, v).cost[v] < 0
+        }
+    }
+}
+
+priv fn verify_signed(o: SignedOracle, result: Result<ShortestPathsI64, Error>)
+    needs { std.test.Asserts } {
+    if result is .Err(err) {
+        verify_witness(o, err)
+        return
+    }
+    assert !o.cyclic
+    if result is .Ok(p) {
+        assert p.start() == n(o.root)
+        let count: u64 = 0
+        for i in 0..o.cost.len() {
+            let v = n(i)
+            assert p.is_reachable(v) == (o.cost[i] != UNSEEN)
+            if o.cost[i] == UNSEEN {
+                assert p.distance(v) is .None
+                assert p.predecessor(v) is .None
+                assert p.path_to(v) is .None
+                continue
+            }
+            count += 1
+            assert p.distance(v) is .Some(w) && w == o.cost[i]
+            assert p.path_to(v) is .Some(_)
+            if p.path_to(v) is .Some(path) {
+                assert path[0] == n(o.root)
+                assert path[path.len() - 1] == v
+                assert path.len() <= o.cost.len()
+                let sum: i64 = 0
+                for j in 1..path.len() {
+                    let from = path[j - 1]
+                    let to = path[j]
+                    assert p.predecessor(to) is .Some(prev) && prev == from
+                    let best = UNSEEN
+                    for (a, b, w) in o.arcs {
+                        if a == from.index() && b == to.index() && w < best { best = w }
+                    }
+                    assert best != UNSEEN
+                    sum += best
                 }
+                assert sum == o.cost[i]
             }
         }
-        if seen[target.to_u64()] != 0u8 {
-            found = true
-        }
+        assert p.reached_count() == count
+        assert p.predecessor(n(o.root)) is .None
     }
-    found
 }
 
-priv fn bf_has_simple_neg_cycle_through(n: u64, edges: [(u32, u32, i64)], target: u32) -> bool {
-    assert n <= 16u64
-    let has_edge: Vec<u8> = Vec.filled<u8>(n * n, 0u8)
-    let min_w: Vec<i64> = Vec.filled<i64>(n * n, 0i64)
-    {
-        let he: [u8] = has_edge.slice_mut(0u64, n * n)
-        let mw: [i64] = min_w.slice_mut(0u64, n * n)
-        for i in 0u64..edges.len {
-            let (ua, va, w): (u32, u32, i64) = edges[i]
-            let idx: u64 = ua.to_u64() * n + va.to_u64()
-            if he[idx] == 0u8 || w < mw[idx] {
-                he[idx] = 1u8
-                mw[idx] = w
+priv fn verify_integral(o: SignedOracle, result: Result<ShortestPathsF64, Error>)
+    needs { std.test.Asserts } {
+    if result is .Err(err) {
+        verify_witness(o, err)
+        return
+    }
+    assert !o.cyclic
+    if result is .Ok(p) {
+        assert p.start() == n(o.root)
+        let count: u64 = 0
+        for i in 0..o.cost.len() {
+            if o.cost[i] == UNSEEN {
+                assert p.distance(n(i)) is .None
+            } else {
+                count += 1
+                assert p.distance(n(i)) is .Some(w) && w == o.cost[i].to_f64()
             }
         }
+        assert p.reached_count() == count
     }
-    let he: [u8] = has_edge.view_of()
-    let mw: [i64] = min_w.view_of()
-    let st_u: [u32; 16] = [0u32; 16]
-    let st_next: [u32; 16] = [0u32; 16]
-    let st_sum: [i64; 16] = [0i64; 16]
-    let st_mask: [u64; 16] = [0u64; 16]
-    let depth: u64 = 1u64
-    let steps: u64 = 0u64
-    st_u[0u64] = target
-    st_next[0u64] = 0u32
-    st_sum[0u64] = 0i64
-    st_mask[0u64] = 1u64 << target.to_u64()
-    let found: bool = false
-    while depth > 0u64 {
-        steps += 1u64
-        assert steps < 100_000u64
-        let top: u64 = depth - 1u64
-        let u: u64 = st_u[top].to_u64()
-        let nv: u64 = st_next[top].to_u64()
-        if nv >= n {
-            depth = depth - 1u64
-            continue
+}
+
+priv fn signed_case(size: u64, arcs: [(u64, u64, i64)], root: u64)
+    needs { std.test.Asserts } fails { Error } {
+    let o = oracle(size, arcs, root)
+    let d = directed<i64>(size, arcs)?
+    verify_signed(o, try d.bellman_ford_i64(n(root)))
+    verify_signed(o, try d.to_csr().bellman_ford_i64(n(root)))
+    let f = directed<f64>(size, integral_floats(arcs))?
+    verify_integral(o, try f.bellman_ford_f64(n(root)))
+    verify_integral(o, try f.to_csr().bellman_ford_f64(n(root)))
+}
+
+priv fn directed_trials(seed: u64, trials: u64, limit: u64, span: u64, offset: i64)
+    needs { std.test.Asserts } fails { Error } {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..trials {
+        let size = 1 + rng.below(limit)
+        let arcs: Vec<(u64, u64, i64)> = []
+        for _ in 0..rng.below(size * 3 + 1) {
+            let a = rng.below(size)
+            let b = rng.below(size)
+            arcs.push((a, b, rng.below(span).to_i64() - offset))
         }
-        st_next[top] = nv.to_u32() + 1u32
-        if he[u * n + nv] == 0u8 {
-            continue
+        signed_case(size, arcs, rng.below(size))?
+    }
+}
+
+test "Seeded directed paths and cycle witnesses agree with full edge scans" (seed: u64) {
+    directed_trials(seed ^ 91, 10, 12, 16, 5)?
+    directed_trials(seed ^ 328, 5, 18, 20, 4)?
+}
+
+test "A planted negative cycle never reports its strict sink" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 634)
+    for _ in 0..5 {
+        let size = 6 + rng.below(7)
+        let arcs: Vec<(u64, u64, i64)> = [
+            (0, 1, 1), (1, 2, -3), (2, 1, 1), (1, 5, 0), (2, 5, -2),
+        ]
+        for _ in 0..size {
+            let a = rng.below(size)
+            if a == 5 { continue }
+            let b = rng.below(size)
+            arcs.push((a, b, rng.below(16).to_i64() - 5))
         }
-        let nsum: i64 = st_sum[top] + mw[u * n + nv]
-        if nv == target.to_u64() {
-            if nsum < 0i64 {
-                found = true
-                break
-            }
-            continue
+        let o = oracle(size, arcs, 0)
+        assert o.cyclic
+        signed_case(size, arcs, 0)?
+    }
+}
+
+test "Undirected signed and floating paths match symmetrized edges" (seed: u64) {
+    let rng = std.rand.seeded(seed ^ 729)
+    for trial in 0..4 {
+        let size = 1 + rng.below(10)
+        let root = rng.below(size)
+        let arcs: Vec<(u64, u64, i64)> = []
+        let both: Vec<(u64, u64, i64)> = []
+        for _ in 0..rng.below(2 * size + 1) {
+            let a = rng.below(size)
+            let b = rng.below(size)
+            let w = rng.below(12).to_i64() - (if trial % 2 == 0 { 3 } else { 0 })
+            arcs.push((a, b, w))
+            both.push((a, b, w))
+            both.push((b, a, w))
         }
-        let bit: u64 = 1u64 << nv
-        if (st_mask[top] & bit) != 0u64 {
-            continue
-        }
-        st_u[depth] = nv.to_u32()
-        st_next[depth] = 0u32
-        st_sum[depth] = nsum
-        st_mask[depth] = st_mask[top] | bit
-        depth = depth + 1u64
-    }
-    found
-}
-
-priv fn bf_verify_witness_i64(
-    n: u64, edges: [(u32, u32, i64)], start: u32, r: Result<ShortestPathsI64, Error>,
-    must_be_neg: bool,
-) {
-    match r {
-        .Err(Error.NegativeCycle { node }) => {
-            assert bf_reachable(n, edges, start, node.raw)
-            assert bf_has_simple_neg_cycle_through(n, edges, node.raw)
-        },
-        .Ok(_) => assert !must_be_neg,
-        .Err(_) => assert false,
-    }
-}
-
-priv fn bf_verify_witness_f64(
-    n: u64, edges: [(u32, u32, i64)], start: u32, r: Result<ShortestPathsF64, Error>,
-    must_be_neg: bool,
-) {
-    match r {
-        .Err(Error.NegativeCycle { node }) => {
-            assert bf_reachable(n, edges, start, node.raw)
-            assert bf_has_simple_neg_cycle_through(n, edges, node.raw)
-        },
-        .Ok(_) => assert !must_be_neg,
-        .Err(_) => assert false,
-    }
-}
-
-test "bellman_ford_cycle_node and overflow classification handle acyclic, cyclic, and lasso chains" {
-    let empty: Vec<u32> = Vec.with_capacity<u32>(0u64)
-    assert bellman_ford_cycle_node(empty.view_of(), 0u32, 0u32) is .None
-    assert bellman_ford_cycle_witness(empty.view_of(), 0u32, 0u32) == nid(0u64)
-
-    let self_pred: [u32; 1] = [NONE_IDX]
-    match bellman_ford_cycle_node(self_pred, 0u32, 0u32) {
-        .Some(node) => assert node.raw == 0u32,
-        .None => assert false,
-    }
-    assert bellman_ford_cycle_witness(self_pred, 0u32, 0u32) == nid(0u64)
-
-    let chain: [u32; 4] = [NONE_IDX, 0u32, 1u32, 2u32]
-    assert bellman_ford_cycle_node(chain, 2u32, 3u32) is .None
-    assert bellman_ford_cycle_witness(chain, 2u32, 3u32) == nid(3u64)
-
-    let cyc3: [u32; 4] = [NONE_IDX, 0u32, 1u32, 2u32]
-    match bellman_ford_cycle_node(cyc3, 3u32, 1u32) {
-        .Some(node) => {
-            assert node.raw >= 1u32
-            assert node.raw <= 3u32
-        },
-        .None => assert false,
-    }
-
-    let lasso: [u32; 6] = [NONE_IDX, 2u32, 1u32, 1u32, 3u32, 4u32]
-    match bellman_ford_cycle_node(lasso, 4u32, 5u32) {
-        .Some(node) => assert node.raw == 1u32 || node.raw == 2u32,
-        .None => assert false,
-    }
-
-    assert bellman_ford_overflow_err_i64(cyc3, 3u32, 1u32, false) == Error.DistanceOverflow {}
-    match bellman_ford_overflow_err_i64(cyc3, 3u32, 1u32, true) {
-        .NegativeCycle { node } => {
-            assert node.raw >= 1u32
-            assert node.raw <= 3u32
-        },
-        _ => assert false,
-    }
-    assert bellman_ford_overflow_err_i64(chain, 2u32, 3u32, true) == Error.DistanceOverflow {}
-}
-
-test "Bellman-Ford returns an on-cycle witness even when a downstream sink relaxes first" {
-    let sink: [(u32, u32, i64); 4] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 3u32, 1i64),
-        (1u32, 2u32, -1i64),
-        (2u32, 1u32, -1i64),
-    ]
-    bf_directed_neg_i64(4u64, sink, 1u32, 2u32)?
-    let sink_f: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, 0.0),
-        (1u32, 3u32, 1.0),
-        (1u32, 2u32, -1.0),
-        (2u32, 1u32, -1.0),
-    ]
-    bf_directed_neg_f64(4u64, sink_f, 1u32, 2u32)?
-
-    let self_loop: [(u32, u32, i64); 1] = [(0u32, 0u32, -1i64)]
-    bf_directed_neg_i64(1u64, self_loop, 0u32, 0u32)?
-    let self_loop_f: [(u32, u32, f64); 1] = [(0u32, 0u32, -1.0)]
-    bf_directed_neg_f64(1u64, self_loop_f, 0u32, 0u32)?
-
-    let tail: [(u32, u32, i64); 6] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 2u32, -1i64),
-        (2u32, 1u32, -1i64),
-        (2u32, 3u32, 1i64),
-        (3u32, 4u32, 1i64),
-        (4u32, 5u32, 1i64),
-    ]
-    bf_directed_neg_i64(6u64, tail, 1u32, 2u32)?
-    let tail_f: [(u32, u32, f64); 6] = [
-        (0u32, 1u32, 0.0),
-        (1u32, 2u32, -1.0),
-        (2u32, 1u32, -1.0),
-        (2u32, 3u32, 1.0),
-        (3u32, 4u32, 1.0),
-        (4u32, 5u32, 1.0),
-    ]
-    bf_directed_neg_f64(6u64, tail_f, 1u32, 2u32)?
-
-    let cyc3: [(u32, u32, i64); 5] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 4u32, 1i64),
-        (1u32, 2u32, -1i64),
-        (2u32, 3u32, 0i64),
-        (3u32, 1u32, 0i64),
-    ]
-    bf_directed_neg_i64(5u64, cyc3, 1u32, 3u32)?
-    let cyc3_f: [(u32, u32, f64); 5] = [
-        (0u32, 1u32, 0.0),
-        (1u32, 4u32, 1.0),
-        (1u32, 2u32, -1.0),
-        (2u32, 3u32, 0.0),
-        (3u32, 1u32, 0.0),
-    ]
-    bf_directed_neg_f64(5u64, cyc3_f, 1u32, 3u32)?
-
-    let und: [(u32, u32, i64); 3] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 2u32, -1i64),
-        (2u32, 3u32, 1i64),
-    ]
-    bf_undirected_neg_i64(4u64, und, 1u32, 2u32)?
-    let und_f: [(u32, u32, f64); 3] = [
-        (0u32, 1u32, 0.0),
-        (1u32, 2u32, -1.0),
-        (2u32, 3u32, 1.0),
-    ]
-    bf_undirected_neg_f64(4u64, und_f, 1u32, 2u32)?
-}
-
-test "Bellman-Ford classifies underflowing negative cycles without hiding acyclic overflow" {
-    let huge_i: [(u32, u32, i64); 8] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 2u32, -4_000_000_000_000_000_000i64),
-        (2u32, 1u32, -4_000_000_000_000_000_000i64),
-        (2u32, 3u32, 1i64),
-        (3u32, 4u32, 1i64),
-        (4u32, 5u32, 1i64),
-        (5u32, 6u32, 1i64),
-        (6u32, 7u32, 1i64),
-    ]
-    bf_all_neg_i64(8u64, huge_i, 1u32, 2u32)?
-    let huge_f: [(u32, u32, f64); 8] = [
-        (0u32, 1u32, 0.0),
-        (1u32, 2u32, -1.0e308),
-        (2u32, 1u32, -1.0e308),
-        (2u32, 3u32, 1.0),
-        (3u32, 4u32, 1.0),
-        (4u32, 5u32, 1.0),
-        (5u32, 6u32, 1.0),
-        (6u32, 7u32, 1.0),
-    ]
-    bf_all_neg_f64(8u64, huge_f, 1u32, 2u32)?
-
-    let loop_i: [(u32, u32, i64); 3] = [
-        (0u32, 1u32, -6_000_000_000_000_000_000i64),
-        (1u32, 1u32, -6_000_000_000_000_000_000i64),
-        (1u32, 2u32, 1i64),
-    ]
-    bf_directed_neg_i64(3u64, loop_i, 1u32, 1u32)?
-    let loop_f: [(u32, u32, f64); 3] = [
-        (0u32, 1u32, -1.0e308),
-        (1u32, 1u32, -1.0e308),
-        (1u32, 2u32, 1.0),
-    ]
-    bf_directed_neg_f64(3u64, loop_f, 1u32, 1u32)?
-
-    let cyc3_i: [(u32, u32, i64); 4] = [
-        (0u32, 1u32, -1i64),
-        (1u32, 2u32, -4_000_000_000_000_000_000i64),
-        (2u32, 3u32, -4_000_000_000_000_000_000i64),
-        (3u32, 1u32, -4_000_000_000_000_000_000i64),
-    ]
-    bf_all_neg_i64(4u64, cyc3_i, 1u32, 3u32)?
-    let cyc3_f: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, -1.0),
-        (1u32, 2u32, -8.0e307),
-        (2u32, 3u32, -8.0e307),
-        (3u32, 1u32, -8.0e307),
-    ]
-    bf_all_neg_f64(4u64, cyc3_f, 1u32, 3u32)?
-
-    let mixed_f: [(u32, u32, f64); 3] = [
-        (0u32, 1u32, 1.0e308),
-        (1u32, 2u32, -1.0e308),
-        (2u32, 1u32, -1.0e308),
-    ]
-    bf_directed_neg_f64(3u64, mixed_f, 1u32, 2u32)?
-
-    let boundary_i: [(u32, u32, i64); 3] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 2u32, -4_611_686_018_427_387_905i64),
-        (2u32, 1u32, -4_611_686_018_427_387_905i64),
-    ]
-    bf_directed_neg_i64(3u64, boundary_i, 1u32, 2u32)?
-
-    let downstream_i: [(u32, u32, i64); 4] = [
-        (0u32, 1u32, -1i64),
-        (1u32, 2u32, -3_000_000_000_000_000_000i64),
-        (2u32, 3u32, -6_000_000_000_000_000_000i64),
-        (2u32, 1u32, -3_000_000_000_000_000_000i64),
-    ]
-    bf_directed_neg_i64(4u64, downstream_i, 1u32, 2u32)?
-    let downstream_f: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, -1.0),
-        (1u32, 2u32, -3.0e307),
-        (2u32, 3u32, -6.0e307),
-        (2u32, 1u32, -3.0e307),
-    ]
-    bf_directed_neg_f64(4u64, downstream_f, 1u32, 2u32)?
-
-    let neg_chain_i: [(u32, u32, i64); 2] = [
-        (0u32, 1u32, -6_000_000_000_000_000_000i64),
-        (1u32, 2u32, -6_000_000_000_000_000_000i64),
-    ]
-    bf_directed_overflow_i64(3u64, neg_chain_i)?
-    let neg_chain_f: [(u32, u32, f64); 2] = [
-        (0u32, 1u32, -1.0e308),
-        (1u32, 2u32, -1.0e308),
-    ]
-    bf_directed_overflow_f64(3u64, neg_chain_f)?
-
-    let pos_chain_i: [(u32, u32, i64); 2] = [
-        (0u32, 1u32, 6_000_000_000_000_000_000i64),
-        (1u32, 2u32, 6_000_000_000_000_000_000i64),
-    ]
-    bf_directed_overflow_i64(3u64, pos_chain_i)?
-    let pos_chain_f: [(u32, u32, f64); 2] = [
-        (0u32, 1u32, 1.0e308),
-        (1u32, 2u32, 1.0e308),
-    ]
-    bf_directed_overflow_f64(3u64, pos_chain_f)?
-
-    let edge_i: [(u32, u32, i64); 3] = [
-        (0u32, 1u32, -6_000_000_000_000_000_000i64),
-        (1u32, 2u32, -6_000_000_000_000_000_000i64),
-        (2u32, 1u32, -1i64),
-    ]
-    bf_directed_overflow_i64(3u64, edge_i)?
-    let edge_f: [(u32, u32, f64); 3] = [
-        (0u32, 1u32, -1.0e308),
-        (1u32, 2u32, -1.0e308),
-        (2u32, 1u32, -1.0),
-    ]
-    bf_directed_overflow_f64(3u64, edge_f)?
-}
-
-test "f64 superaccumulator addition comparison and rounding are exact" {
-    let m: f64 = std.f64.MAX
-    let tiny: f64 = std.f64.from_bits(1u64)
-    let half_ulp: f64 = std.f64.from_bits(0x7C90_0000_0000_0000u64)
-    let two53: f64 = std.f64.from_bits(0x4340_0000_0000_0000u64)
-
-    let a: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a, 0u64, m)
-    f64_acc_add(mut a, 0u64, tiny)
-    f64_acc_add(mut a, 0u64, -m)
-    assert !f64_acc_is_neg(a, 0u64)
-    assert f64_acc_to_f64(a, 0u64) == .Some(tiny)
-
-    let b: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut b, 0u64, m)
-    f64_acc_add(mut b, 0u64, -tiny)
-    f64_acc_add(mut b, 0u64, -m)
-    assert f64_acc_is_neg(b, 0u64)
-    assert f64_acc_to_f64(b, 0u64) == .Some(-tiny)
-
-    let c: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut c, 0u64, two53)
-    f64_acc_add(mut c, 0u64, 1.0)
-    assert f64_acc_to_f64(c, 0u64) == .Some(two53)
-
-    let d: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut d, 0u64, two53)
-    f64_acc_add(mut d, 0u64, 2.0)
-    assert f64_acc_to_f64(d, 0u64) == .Some(two53 + 2.0)
-
-    let e: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut e, 0u64, two53)
-    f64_acc_add(mut e, 0u64, 3.0)
-    assert f64_acc_to_f64(e, 0u64) == .Some(two53 + 4.0)
-
-    let f: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut f, 0u64, m)
-    f64_acc_add(mut f, 0u64, half_ulp)
-    assert f64_acc_to_f64(f, 0u64) is .None
-
-    let g: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut g, 0u64, m)
-    f64_acc_add(mut g, 0u64, half_ulp)
-    f64_acc_add(mut g, 0u64, -tiny)
-    assert f64_acc_to_f64(g, 0u64) == .Some(m)
-
-    let h: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut h, 0u64, tiny)
-    assert f64_acc_to_f64(h, 0u64) == .Some(tiny)
-    let i: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut i, 0u64, -tiny)
-    assert f64_acc_to_f64(i, 0u64) == .Some(-tiny)
-    let z: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut z, 0u64, -0.0)
-    f64_acc_add(mut z, 0u64, 0.0)
-    assert !f64_acc_is_neg(z, 0u64)
-    assert f64_acc_to_f64(z, 0u64) == .Some(0.0)
-
-    let one_a: [u64; 35] = [0u64; 35]
-    let two_a: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut one_a, 0u64, 1.0)
-    f64_acc_add(mut two_a, 0u64, 2.0)
-    assert f64_acc_lt(one_a, 0u64, two_a, 0u64)
-    assert !f64_acc_lt(two_a, 0u64, one_a, 0u64)
-    let neg_a: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut neg_a, 0u64, -3.0)
-    assert f64_acc_lt(neg_a, 0u64, one_a, 0u64)
-
-    let min_norm: f64 = std.f64.from_bits(0x0010_0000_0000_0000u64)
-    let max_sub: f64 = std.f64.from_bits(0x000F_FFFF_FFFF_FFFFu64)
-    let max_exp1: f64 = std.f64.from_bits(0x001F_FFFF_FFFF_FFFFu64)
-    let exp2: f64 = std.f64.from_bits(0x0020_0000_0000_0000u64)
-    let a_min: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_min, 0u64, min_norm)
-    assert f64_acc_to_f64(a_min, 0u64) == .Some(min_norm)
-    let a_min_neg: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_min_neg, 0u64, -min_norm)
-    assert f64_acc_to_f64(a_min_neg, 0u64) == .Some(-min_norm)
-    let a_sub: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_sub, 0u64, max_sub)
-    assert f64_acc_to_f64(a_sub, 0u64) == .Some(max_sub)
-    let a_cross: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_cross, 0u64, max_sub)
-    f64_acc_add(mut a_cross, 0u64, tiny)
-    assert f64_acc_to_f64(a_cross, 0u64) == .Some(min_norm)
-    let a_max1: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_max1, 0u64, max_exp1)
-    assert f64_acc_to_f64(a_max1, 0u64) == .Some(max_exp1)
-    let a_exp2: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_exp2, 0u64, exp2)
-    assert f64_acc_to_f64(a_exp2, 0u64) == .Some(exp2)
-    let a_tie: [u64; 35] = [0u64; 35]
-    f64_acc_add(mut a_tie, 0u64, exp2)
-    f64_acc_add(mut a_tie, 0u64, tiny)
-    assert f64_acc_to_f64(a_tie, 0u64) == .Some(exp2)
-}
-
-test "Bellman-Ford f64 rounding checks follow exact cycle signs" {
-    let m: f64 = std.f64.MAX
-    let x: f64 = std.f64.from_bits(0x7C70_0000_0000_0000u64)
-    let big: f64 = std.f64.from_bits(0x4340_0000_0000_0000u64)
-
-    let pos_cycle: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, -m),
-        (1u32, 2u32, 3.0 * x),
-        (2u32, 3u32, 3.0 * x),
-        (3u32, 1u32, -5.0 * x),
-    ]
-    bf_directed_overflow_f64(4u64, pos_cycle)?
-
-    let zero_cycle: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, -m),
-        (1u32, 2u32, 3.0 * x),
-        (2u32, 3u32, 2.0 * x),
-        (3u32, 1u32, -5.0 * x),
-    ]
-    bf_directed_overflow_f64(4u64, zero_cycle)?
-
-    let neg_cycle: [(u32, u32, f64); 4] = [
-        (0u32, 1u32, -m),
-        (1u32, 2u32, 3.0 * x),
-        (2u32, 3u32, x),
-        (3u32, 1u32, -5.0 * x),
-    ]
-    bf_directed_neg_f64(4u64, neg_cycle, 1u32, 3u32)?
-
-    let parallel_neg: [(u32, u32, f64); 5] = [
-        (0u32, 1u32, -m),
-        (1u32, 2u32, 3.0 * x),
-        (1u32, 2u32, x),
-        (2u32, 3u32, 3.0 * x),
-        (3u32, 1u32, -5.0 * x),
-    ]
-    bf_directed_neg_f64(4u64, parallel_neg, 1u32, 3u32)?
-
-    let u: f64 = 4.0 * x
-    let m2: f64 = 3.0 * std.f64.from_bits(0x7FC0_0000_0000_0000u64)
-    let downstream: [(u32, u32, f64); 7] = [
-        (0u32, 1u32, m2),
-        (1u32, 2u32, 0.375 * u),
-        (2u32, 3u32, 0.375 * u),
-        (3u32, 4u32, 0.375 * u),
-        (4u32, 5u32, -m2),
-        (5u32, 0u32, -u),
-        (5u32, 6u32, -m),
-    ]
-    bf_directed_overflow_f64(7u64, downstream)?
-
-    let round_edges: [(u32, u32, f64); 4] = [
-        (3u32, 2u32, 1.0),
-        (2u32, 1u32, big),
-        (1u32, 0u32, 1.0),
-        (0u32, 2u32, -big),
-    ]
-    let g: DiGraph<(), f64> = bf_di_f64(4u64, round_edges)?
-    let sp_d: ShortestPathsF64 = g.bellman_ford_f64(nid(3u64))?
-    let csr: CsrDiGraph<(), f64> = g.to_csr()
-    let sp_c: ShortestPathsF64 = csr.bellman_ford_f64(nid(3u64))?
-    assert sp_d.distance(nid(3u64)) == .Some(0.0)
-    assert sp_d.distance(nid(2u64)) == .Some(1.0)
-    assert sp_d.distance(nid(1u64)) == .Some(big)
-    assert sp_d.distance(nid(0u64)) == .Some(big + 2.0)
-    assert sp_c.distance(nid(3u64)) == .Some(0.0)
-    assert sp_c.distance(nid(2u64)) == .Some(1.0)
-    assert sp_c.distance(nid(1u64)) == .Some(big)
-    assert sp_c.distance(nid(0u64)) == .Some(big + 2.0)
-
-    let zero_edges: [(u32, u32, f64); 4] = [
-        (3u32, 2u32, 1.0),
-        (2u32, 1u32, big),
-        (1u32, 0u32, 0.0),
-        (0u32, 2u32, -big),
-    ]
-    let gz: DiGraph<(), f64> = bf_di_f64(4u64, zero_edges)?
-    let spz_d: ShortestPathsF64 = gz.bellman_ford_f64(nid(3u64))?
-    let csrz: CsrDiGraph<(), f64> = gz.to_csr()
-    let spz_c: ShortestPathsF64 = csrz.bellman_ford_f64(nid(3u64))?
-    assert spz_d.distance(nid(3u64)) == .Some(0.0)
-    assert spz_d.distance(nid(2u64)) == .Some(1.0)
-    assert spz_d.distance(nid(1u64)) == .Some(big)
-    assert spz_d.distance(nid(0u64)) == .Some(big)
-    assert spz_c.distance(nid(3u64)) == .Some(0.0)
-    assert spz_c.distance(nid(2u64)) == .Some(1.0)
-    assert spz_c.distance(nid(1u64)) == .Some(big)
-    assert spz_c.distance(nid(0u64)) == .Some(big)
-
-    let mixed: [(u32, u32, f64); 7] = [
-        (3u32, 2u32, 1.0),
-        (2u32, 1u32, big),
-        (1u32, 0u32, 1.0),
-        (0u32, 2u32, -big),
-        (3u32, 4u32, 0.0),
-        (4u32, 5u32, -1.0),
-        (5u32, 4u32, -1.0),
-    ]
-    let gm: DiGraph<(), f64> = bf_di_f64(6u64, mixed)?
-    let cm: CsrDiGraph<(), f64> = gm.to_csr()
-    let gm_res: Result<ShortestPathsF64, Error> = try gm.bellman_ford_f64(nid(3u64))
-    match gm_res {
-        .Err(Error.NegativeCycle { node }) => {
-            assert node.raw == 4u32 || node.raw == 5u32
-        },
-        _ => assert false,
-    }
-    let cm_res: Result<ShortestPathsF64, Error> = try cm.bellman_ford_f64(nid(3u64))
-    match cm_res {
-        .Err(Error.NegativeCycle { node }) => {
-            assert node.raw == 4u32 || node.raw == 5u32
-        },
-        _ => assert false,
-    }
-}
-
-test "Differential: Bellman-Ford NegativeCycle witness always lies on a reachable negative cycle" {
-    let rng: std.rand.Rng = std.rand.seeded(0xBE11A_2026u64)
-    for trial in 0u64..80u64 {
-        let n: u64 = 1u64 + rng.below(12u64)
-        let m: u64 = rng.below(n * 3u64 + 1u64)
-        let edges_i: Vec<(u32, u32, i64)> = Vec.with_capacity<(u32, u32, i64)>(m)
-        let edges_f: Vec<(u32, u32, f64)> = Vec.with_capacity<(u32, u32, f64)>(m)
-        for _ in 0u64..m {
-            let u: u32 = rng.below(n).to_u32()
-            let v: u32 = rng.below(n).to_u32()
-            let w: i64 = rng.below(16u64).to_i64() - 5i64
-            edges_i.push((u, v, w))
-            edges_f.push((u, v, w.to_f64()))
-        }
-        let start: u32 = (trial % n).to_u32()
-        let gi: DiGraph<(), i64> = bf_di_i64(n, edges_i.view_of())?
-        let csr_i: CsrDiGraph<(), i64> = gi.to_csr()
-        let gf: DiGraph<(), f64> = bf_di_f64(n, edges_f.view_of())?
-        let csr_f: CsrDiGraph<(), f64> = gf.to_csr()
-        let start_id: NodeId = NodeId { raw: start }
-        let ri_d: Result<ShortestPathsI64, Error> = try gi.bellman_ford_i64(start_id)
-        let ri_c: Result<ShortestPathsI64, Error> = try csr_i.bellman_ford_i64(start_id)
-        let rf_d: Result<ShortestPathsF64, Error> = try gf.bellman_ford_f64(start_id)
-        let rf_c: Result<ShortestPathsF64, Error> = try csr_f.bellman_ford_f64(start_id)
-        bf_verify_witness_i64(n, edges_i.view_of(), start, ri_d, false)
-        bf_verify_witness_i64(n, edges_i.view_of(), start, ri_c, false)
-        bf_verify_witness_f64(n, edges_i.view_of(), start, rf_d, false)
-        bf_verify_witness_f64(n, edges_i.view_of(), start, rf_c, false)
-    }
-
-    let self_edges: [(u32, u32, i64); 3] = [
-        (0u32, 1u32, 0i64),
-        (1u32, 1u32, -1i64),
-        (1u32, 0u32, 0i64),
-    ]
-    assert !bf_has_simple_neg_cycle_through(2u64, self_edges, 0u32)
-    assert bf_has_simple_neg_cycle_through(2u64, self_edges, 1u32)
-
-    let rng_s: std.rand.Rng = std.rand.seeded(0x5A17_2026u64)
-    for _ in 0u64..40u64 {
-        let n: u64 = 6u64 + rng_s.below(7u64)
-        let extra: u64 = rng_s.below(n * 2u64 + 1u64)
-        let cap: u64 = extra + 8u64
-        let edges_i: Vec<(u32, u32, i64)> = Vec.with_capacity<(u32, u32, i64)>(cap)
-        let edges_f: Vec<(u32, u32, f64)> = Vec.with_capacity<(u32, u32, f64)>(cap)
-        edges_i.push((0u32, 1u32, 0i64))
-        edges_f.push((0u32, 1u32, 0.0))
-        let cw: i64 = -1i64 - rng_s.below(5u64).to_i64()
-        edges_i.push((1u32, 2u32, cw))
-        edges_f.push((1u32, 2u32, cw.to_f64()))
-        edges_i.push((2u32, 1u32, -1i64))
-        edges_f.push((2u32, 1u32, -1.0))
-        edges_i.push((2u32, 3u32, 1i64))
-        edges_f.push((2u32, 3u32, 1.0))
-        edges_i.push((2u32, 4u32, 1i64))
-        edges_f.push((2u32, 4u32, 1.0))
-        edges_i.push((2u32, 5u32, 1i64))
-        edges_f.push((2u32, 5u32, 1.0))
-        edges_i.push((3u32, 4u32, 1i64))
-        edges_f.push((3u32, 4u32, 1.0))
-        edges_i.push((4u32, 5u32, 1i64))
-        edges_f.push((4u32, 5u32, 1.0))
-        for _ in 0u64..extra {
-            let u: u32 = rng_s.below(n).to_u32()
-            let v: u32 = rng_s.below(n).to_u32()
-            let w: i64 = rng_s.below(16u64).to_i64() - 5i64
-            if u != 5u32 {
-                edges_i.push((u, v, w))
-                edges_f.push((u, v, w.to_f64()))
-            }
-        }
-        let start: u32 = 0u32
-        let gi: DiGraph<(), i64> = bf_di_i64(n, edges_i.view_of())?
-        let csr_i: CsrDiGraph<(), i64> = gi.to_csr()
-        let gf: DiGraph<(), f64> = bf_di_f64(n, edges_f.view_of())?
-        let csr_f: CsrDiGraph<(), f64> = gf.to_csr()
-        let start_id: NodeId = NodeId { raw: start }
-        let ri_d: Result<ShortestPathsI64, Error> = try gi.bellman_ford_i64(start_id)
-        let ri_c: Result<ShortestPathsI64, Error> = try csr_i.bellman_ford_i64(start_id)
-        let rf_d: Result<ShortestPathsF64, Error> = try gf.bellman_ford_f64(start_id)
-        let rf_c: Result<ShortestPathsF64, Error> = try csr_f.bellman_ford_f64(start_id)
-        bf_verify_witness_i64(n, edges_i.view_of(), start, ri_d, true)
-        bf_verify_witness_i64(n, edges_i.view_of(), start, ri_c, true)
-        bf_verify_witness_f64(n, edges_i.view_of(), start, rf_d, true)
-        bf_verify_witness_f64(n, edges_i.view_of(), start, rf_c, true)
+        let o = oracle(size, both, root)
+        let u = undirected<i64>(size, arcs)?
+        let f = undirected<f64>(size, integral_floats(arcs))?
+        verify_signed(o, try u.bellman_ford_i64(n(root)))
+        verify_signed(o, try u.to_csr().bellman_ford_i64(n(root)))
+        verify_integral(o, try f.bellman_ford_f64(n(root)))
+        verify_integral(o, try f.to_csr().bellman_ford_f64(n(root)))
     }
 }

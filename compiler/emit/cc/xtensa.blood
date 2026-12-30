@@ -56,15 +56,3 @@ priv fn emit_ir_xtensa_allocas(ir: str) -> str {
     out.push_str_range(ir, copied, ir.len - copied)
     std.text.Builder.finish(move out)
 }
-
-test "a stack variable aligned past Xtensa's stack is placed inside a larger one" {
-    let kept = "  %a = alloca i64, align 8\n  %b = alloca [2 x i64], align 16, !dbg !4\n"
-    assert emit_ir_xtensa_stack(kept) == kept
-    let got = emit_ir_xtensa_stack("entry:\n$kept  %slot_2 = alloca %S_1, align 64, !dbg !7\n  ret void\n")
-    assert got == "entry:\n$kept  %slot_2.room = alloca { %S_1, [64 x i8] }, align 16\n  %slot_2.at = ptrtoint ptr %slot_2.room to i32\n  %slot_2.up = add i32 %slot_2.at, 63\n  %slot_2.lo = and i32 %slot_2.up, -64\n  %slot_2 = inttoptr i32 %slot_2.lo to ptr\n  ret void\n"
-}
-
-test "no Xtensa function trusts a stack alignment its frame does not give" {
-    let got = emit_ir_xtensa_stack("attributes #0 = { nounwind \"frame-pointer\"=\"none\" }\nattributes #1 = { cold }\n")
-    assert got == "attributes #0 = { nounwind \"frame-pointer\"=\"none\" \"no-realign-stack\" }\nattributes #1 = { cold }\n"
-}

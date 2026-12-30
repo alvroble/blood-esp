@@ -306,7 +306,10 @@ test "lift cfg refuses a closure body that holds a closure table of its own" {
 }
 
 pub fn lift_closure(enclosing: blood.cfg.Cfg, index: u32) -> Option<blood.cfg.Cfg> {
-    (try lift_cfg_body(enclosing, index)).ok()
+    match try lift_cfg_body(enclosing, index, blood.Sigs.empty(), .None) {
+        .Ok((g, _)) => .Some(g)
+        .Err(_) => .None
+    }
 }
 
 
@@ -424,7 +427,7 @@ test "lift cfg remaps every op operand kind and refuses SelfRef" {
     blood.Column.append(mut locals, blood.cfg.CfgLocal { ty: u, binder: blood.Binder.View })
     let ids = Map.new<blood.ClosureId, blood.ClosureId>()
     ids.insert(blood.Ordinal.of(2), blood.Ordinal.of(0))
-    let out = lift_project(src.clone(), map, locals, ids)?
+    let out = lift_project(src, map, locals, ids, .NoSelfRef)?
     let s0: blood.cfg.UseId = blood.Ordinal.of(0)
     assert out.ops.rows[0] == blood.cfg.Op.Read { dst: t0, site: s0 }
     assert out.ops.rows[1] == blood.cfg.Op.Fill { dst: blood.Ordinal.of(0), src: t0 }
@@ -437,41 +440,35 @@ test "lift cfg remaps every op operand kind and refuses SelfRef" {
 
     let bad = src.clone()
     blood.Column.append(mut bad.ops, blood.cfg.Op.Call { dst: t0, callee: blood.Callee.SelfRef, args: [], type_args: [], evidence: [], conventions: [] })
-    let refused = try { let _ = lift_project(bad, map, locals, ids)?; false } catch { blood.Unsupported { .. } => true }
-    assert refused
+    assert (try lift_project(bad, map, locals, ids, .NoSelfRef)) is .Err(_)
 
     let bad_up = src.clone()
     blood.Column.append(mut bad_up.paths, blood.cfg.Path { root: blood.cfg.Root.Local { local: q }, steps: [], up: Option.Some(blood.Ordinal.of(99)) })
-    let refused_up = try { let _ = lift_project(bad_up, map, locals, ids)?; false } catch { blood.Unsupported { .. } => true }
-    assert refused_up
+    assert (try lift_project(bad_up, map, locals, ids, .NoSelfRef)) is .Err(_)
 
     let bad_path = src.clone()
     blood.Column.append(mut bad_path.places, blood.cfg.Place { root: blood.cfg.Root.Local { local: q }, steps: [], ty: u, path: blood.Ordinal.of(99), up: Option.None })
-    let refused_path = try { let _ = lift_project(bad_path, map, locals, ids)?; false } catch { blood.Unsupported { .. } => true }
-    assert refused_path
+    assert (try lift_project(bad_path, map, locals, ids, .NoSelfRef)) is .Err(_)
 
     let bad_pup = src.clone()
     blood.Column.append(mut bad_pup.places, blood.cfg.Place { root: blood.cfg.Root.Local { local: q }, steps: [], ty: u, path: blood.Ordinal.of(1), up: Option.Some(blood.Ordinal.of(99)) })
-    assert try { let _ = lift_project(bad_pup, map, locals, ids)?; false } catch { blood.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
-
     let bad_use = src.clone()
     blood.Column.append(mut bad_use.uses, blood.cfg.UseSite { place: blood.Ordinal.of(99), how: blood.cfg.Use.View, op: blood.Ordinal.of(0) })
-    assert try { let _ = lift_project(bad_use, map, locals, ids)?; false } catch { blood.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
-
     let bad_sarg = src.clone()
     bad_sarg.spliced_calls.push(blood.cfg.SplicedCallSite {
         callee: blood.Callee.Local { local: 1 },
         args: [blood.cfg.SplicedArg { binder: .View, place: Option.Some(blood.Ordinal.of(99)) }],
     })
-    assert try { let _ = lift_project(bad_sarg, map, locals, ids)?; false } catch { blood.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
-
     let bad_scap = src.clone()
     bad_scap.capture_facts.push(blood.cfg.CfgClosure { params: [], captures: [q], capture_modes: [blood.Binder.View], ret: u, body: blood.cfg.Cfg { entry: blood.Ordinal.of(0), types: lift_types() } })
     bad_scap.spliced_calls.push(blood.cfg.SplicedCallSite {
         callee: blood.Callee.Local { local: 1 },
         captures: [blood.cfg.SplicedCapture { place: blood.Ordinal.of(99), facts: 0u32, row: 0u32 }],
     })
-    assert try { let _ = lift_project(bad_scap, map, locals, ids)?; false } catch { blood.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
+    for bg in [bad_pup, bad_use, bad_sarg, bad_scap] {
+        let r = try lift_project(bg, map, locals, ids, .NoSelfRef)
+        assert r is .Err(blood.Unsupported { feature: .Link(.BadCallback), .. })
+    }
 }
 
 test "lift_cfg inserts publish bool before captures for adapted closures and keeps sig non-forwarding" {
@@ -880,4 +877,320 @@ test "lift_thread_publish allows nested refs to unpromoted, disjoint, or suppres
     assert gs.uses.rows.len() == uses_before
     assert gs.closures.rows[0].adapter is blood.cfg.CallbackAdapter.SuppressPublish
     assert gs.closures.rows[0].captures == [cap_x]
+}
+
+@derive(Copy)
+priv enum LiftUnitSeed { Absent, Present }
+
+priv fn lift_post_snapshot_check(ret_node: blood.TyNode, env: blood.Sigs, seed: LiftUnitSeed, adapter: blood.cfg.CallbackAdapter) fails { blood.Unsupported, NotFound } {
+    let g = lift_spliced_cfg()?
+    let cl = g.closures.rows[0].clone()
+    cl.adapter = adapter
+    // Snapshot keeps the 3 pre-splice locals [p, u, q] and sets header.ret to index 2 (ret_node).
+    let cf = cl.body.capture_facts[0].clone()
+    let ret_ty: blood.TyId = blood.Ordinal.of(cf.body.types.nodes.len())
+    cf.body.types.nodes.push(ret_node.clone())
+    if seed is .Present {
+        cf.body.types.nodes.push(.Unit)
+    }
+    let cf_types_before = cf.body.types.nodes.len()
+    cf.ret = ret_ty
+    cf.body.header.ret = ret_ty
+    cf.body.blocks = blood.Column.from_rows([blood.cfg.Block { ops: [], term: .Unreachable, loop_head: .None }])
+    cf.body.ops = blood.Column.new<blood.cfg.OpId, blood.cfg.Op>()
+    cf.body.uses = blood.Column.new<blood.cfg.UseId, blood.cfg.UseSite>()
+    cf.body.spans = blood.Column.new<blood.cfg.OpId, Option<u32>>()
+    cf.body.temps = blood.Column.new<blood.cfg.TempId, blood.TyId>()
+
+    let inner_body = cf.body.clone()
+    blood.Column.append(mut cf.body.closures, blood.cfg.CfgClosure {
+        params: [],
+        captures: [blood.Ordinal.of(0)],
+        capture_modes: [.View],
+        ret: ret_ty,
+        body: inner_body,
+    })
+    cl.body.capture_facts[0] = cf
+
+    // Post-snapshot enclosing closure adds three new types (index 2 collides with ret_ty; index 4 is
+    // strictly past cf.body.types even when Unit was seeded) and fills two post-snapshot locals.
+    let i32_node = blood.TyNode.Int { signed: true, bits: 32 }
+    let i16_node = blood.TyNode.Int { signed: true, bits: 16 }
+    let i8_node = blood.TyNode.Int { signed: true, bits: 8 }
+    let t_collide: blood.TyId = blood.Ordinal.of(2)
+    let t_oob: blood.TyId = blood.Ordinal.of(4)
+    for node in [i32_node, i16_node, i8_node] {
+        g.types.nodes.push(node.clone())
+        cl.body.types.nodes.push(node.clone())
+    }
+    let r0 = blood.push_id(mut cl.body.locals, blood.cfg.CfgLocal { ty: t_collide, binder: .Move })
+    let r1 = blood.push_id(mut cl.body.locals, blood.cfg.CfgLocal { ty: t_oob, binder: .Move })
+    let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: t_collide, binder: .Move })
+    let _ = blood.push_id(mut g.locals, blood.cfg.CfgLocal { ty: t_oob, binder: .Move })
+    let ix = blood.cfg.PlaceIndex.of(cl.body)
+    let p0 = ix.root(mut cl.body, .Local(r0), t_collide)
+    let p1 = ix.root(mut cl.body, .Local(r1), t_oob)
+    let v0 = blood.push_id(mut cl.body.temps, t_collide)
+    let v1 = blood.push_id(mut cl.body.temps, t_oob)
+    let o0 = blood.cfg.cfg_append_op(mut cl.body, .Pure { dst: v0, scalar: .Lit(0), args: [], traps: false }, .None)
+    let o1 = blood.cfg.cfg_append_op(mut cl.body, .Fill { dst: p0, src: v0 }, .None)
+    let o2 = blood.cfg.cfg_append_op(mut cl.body, .Pure { dst: v1, scalar: .Lit(0), args: [], traps: false }, .None)
+    let o3 = blood.cfg.cfg_append_op(mut cl.body, .Fill { dst: p1, src: v1 }, .None)
+    let blk0 = cl.body.blocks.rows[0].clone()
+    let ops: Vec<blood.cfg.OpId> = [o0, o1, o2, o3]
+    for op in blk0.ops { ops.push(op) }
+    blk0.ops = ops
+    blood.put(mut cl.body.blocks, blood.Ordinal.of<blood.cfg.BlockId>(0), move blk0)?
+    blood.put(mut g.closures, blood.Ordinal.of<blood.ClosureId>(0), move cl)?
+    g.validate()?
+
+    let lifted = lift_cfg(blood.Hash { a: 41, b: 0, c: 0, d: 0 }, g, env, 0)?
+    let out = lifted.cfg
+    out.validate()?
+    let has_pub = !(adapter is .None)
+    let base: u64 = if has_pub { 3 } else { 2 }
+    assert out.locals.rows.len() == base + 2
+    let expected_unit_len = if seed is .Present { cf_types_before } else { cf_types_before + 1 }
+    let expected_len = if has_pub { expected_unit_len + 1 } else { expected_unit_len }
+    let out_cf = out.capture_facts[0].body
+    lift_assert_padded_snapshot(out_cf, ret_node, ret_ty, expected_len, adapter)
+    lift_assert_padded_snapshot(out_cf.closures.rows[0].body, ret_node, ret_ty, expected_len, adapter)
+}
+
+priv fn lift_assert_padded_snapshot(snap: blood.cfg.Cfg, ret_node: blood.TyNode, ret_ty: blood.TyId, expected_len: u64, adapter: blood.cfg.CallbackAdapter) {
+    let has_pub = !(adapter is .None)
+    let base: u64 = if has_pub { 3 } else { 2 }
+    assert snap.types.nodes.len() == expected_len
+    assert snap.types.nodes[2] == ret_node
+    assert snap.locals.rows[0].ty == blood.Ordinal.of(0)
+    let cap_idx: u64 = if has_pub { 2 } else { 1 }
+    assert snap.locals.rows[cap_idx].ty == blood.Ordinal.of(0)
+    if has_pub {
+        let pub_ty = blood.Ordinal.index(snap.locals.rows[1].ty)
+        assert snap.types.nodes[pub_ty] is .Bool
+    }
+    for k in [base, base + 1] {
+        let loc = snap.locals.rows[k]
+        assert loc.ty != ret_ty
+        assert snap.types.nodes[blood.Ordinal.index(loc.ty)] is .Unit
+        assert loc.binder is .View
+    }
+}
+
+test "lift_fact_locals pads post-snapshot locals with Unit instead of linear, view, or Never header.ret" {
+    let lin_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [],
+        types: blood.Types { nodes: [.Int { signed: false, bits: 64 }] },
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 77, b: 1 },
+            fields: [blood.SigField { name: "raw", ty: blood.Ordinal.of(0), has_default: false, private: false }],
+            ownership: .Linear,
+        },
+    }
+    let lin_env = blood.Sigs {
+        defs: [blood.Hash { a: 77, b: 0, c: 0, d: 0 }],
+        sigs: [lin_sig],
+        edges: [[]],
+        slot: [0],
+    }
+    let lin_node = blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }
+    let view_node = blood.TyNode.View(blood.Ordinal.of(0))
+    let never_node = blood.TyNode.Never
+    lift_post_snapshot_check(lin_node, lin_env, .Absent, .None)?
+    lift_post_snapshot_check(view_node, blood.Sigs.empty(), .Absent, .None)?
+    lift_post_snapshot_check(view_node, blood.Sigs.empty(), .Present, .None)?
+    lift_post_snapshot_check(never_node, blood.Sigs.empty(), .Absent, .Infallible)?
+
+    // Out-of-range destination local fails closed with Unsupported.
+    let oob_body = blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
+    let oob_map = Map.new<blood.LocalId, blood.LocalId>()
+    oob_map.insert(blood.Ordinal.of(0), blood.Ordinal.of(1))
+    let oob_refused = try {
+        lift_fact_locals(mut oob_body, blood.Column.new<blood.LocalId, blood.cfg.CfgLocal>(), oob_map)?
+        false
+    } catch {
+        blood.Unsupported { .. } => true
+    }
+    assert oob_refused
+}
+
+priv fn lift_self_fn_sig(
+    move generics: Vec<blood.SigGeneric>, move needs: Vec<blood.SlotPath>,
+) -> blood.Sig {
+    let types = lift_types()
+    let u: blood.TyId = blood.Ordinal.of(0)
+    let node = blood.SigNode.Fn {
+        params: [blood.SigParam { binder: .View, ty: u }], ret: u, needs, fails: [],
+        has_requires: false, inline: false, budget: .None, intrinsic: .None, from: [],
+    }
+    blood.Sig {
+        hash: blood.check.sig_digest(generics, types, node, [], [], []),
+        generics, types, node,
+    }
+}
+
+priv fn lift_self_env(
+    lin: blood.DefSubject, move sig: blood.Sig, move slot: Vec<u32>,
+) -> blood.Sigs {
+    blood.Sigs {
+        lineages: [lin], slot, defs: [blood.Hash { a: 42, b: 0, c: 0, d: 0 }],
+        sigs: [sig], edges: [[]],
+    }
+}
+
+priv fn lift_self_services_env(
+    lin: blood.DefSubject, move sig: blood.Sig, move services: Vec<blood.Sig>,
+) -> blood.Sigs {
+    let env = lift_self_env(lin, move sig, [])
+    let i: u64 = 0
+    for svc in move services {
+        let row = (i + 1).to_u32()
+        env.lineages.push(.Definition { hi: 0, lo: 100 + i })
+        env.defs.push(blood.Hash { a: 100 + i, b: 0, c: 0, d: 0 })
+        env.sigs.push(move svc)
+        env.edges.push([])
+        env.edges[0].push(.Some(row))
+        i += 1
+    }
+    env
+}
+
+priv fn lift_self_leaf(call_self: bool) -> blood.cfg.Cfg {
+    let u: blood.TyId = blood.Ordinal.of(0)
+    let b = blood.cfg.Cfg { entry: blood.Ordinal.of(0), types: lift_types() }
+    b.header.ret = u
+    let t0 = blood.push_id(mut b.temps, u)
+    let ops: Vec<blood.cfg.OpId> = []
+    if call_self {
+        ops.push(blood.push_id(mut b.ops, blood.cfg.Op.Call {
+            dst: t0, callee: .SelfRef, args: [], type_args: [], evidence: [], conventions: [],
+        }))
+    }
+    blood.Column.append(mut b.blocks, blood.cfg.Block {
+        ops, term: .Return { value: t0 }, loop_head: .None,
+    })
+    b
+}
+
+priv fn lift_self_enclosing(with_self_call: bool, nested: bool) -> blood.cfg.Cfg {
+    let u: blood.TyId = blood.Ordinal.of(0)
+    let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), types: lift_types() }
+    if nested {
+        let outer = blood.cfg.Cfg { entry: blood.Ordinal.of(0), types: lift_types() }
+        outer.header.ret = u
+        let t0 = blood.push_id(mut outer.temps, u)
+        let oi = blood.push_id(mut outer.ops, blood.cfg.Op.Closure {
+            dst: t0, closure: blood.Ordinal.of(1), captures: [],
+        })
+        blood.Column.append(mut outer.blocks, blood.cfg.Block {
+            ops: [oi], term: .Return { value: t0 }, loop_head: .None,
+        })
+        blood.Column.append(mut g.closures, blood.cfg.CfgClosure {
+            params: [], captures: [], ret: u, body: outer,
+        })
+    }
+    blood.Column.append(mut g.closures, blood.cfg.CfgClosure {
+        params: [], captures: [], ret: u, body: lift_self_leaf(with_self_call),
+    })
+    g
+}
+
+test "lift_cfg rewrites SelfRef to a plain Fn parent slot and fails closed otherwise" {
+    let sub = blood.DefSubject.Definition { hi: 0, lo: 42 }
+    let parent = blood.DefSubject.id(sub)
+    let plain_sig = lift_self_fn_sig([], [])
+
+    // Non-recursive closure leaves `env.slot` untouched.
+    let e0 = lift_self_env(sub, plain_sig.clone(), [])
+    let quiet = lift_cfg(parent, lift_self_enclosing(false, false), e0, 0)?
+    assert quiet.env.slot.is_empty()
+
+    // Recursive closure (direct and nested) appends a slot when absent and reuses it when present.
+    let e1 = lift_self_env(sub, plain_sig.clone(), [])
+    let added = lift_cfg(parent, lift_self_enclosing(true, true), e1, 0)?
+    assert added.env.slot == [0u32]
+    assert added.cfg.closures.rows[0].body.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+
+    let e2 = lift_self_env(sub, plain_sig.clone(), [0u32])
+    let reused = lift_cfg(parent, lift_self_enclosing(true, false), e2, 0)?
+    assert reused.env.slot == [0u32]
+    assert reused.cfg.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+
+    // Resolved foreign and zero-op marker `needs` carry no evidence and lift as plain `Fn`s.
+    let rec = lift_self_enclosing(true, false)
+    let u_ty: blood.TyId = blood.Ordinal.of(0)
+    let one_op = blood.SigOp { name: "op", params: [], ret: u_ty, fails: [], symbol: .None }
+    let foreign_svc = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: lift_types(),
+        node: .Service {
+            origin: blood.NominalOrigin { a: 3, b: 1 }, ops: [one_op.clone()], foreign: true,
+        },
+    }
+    let marker_svc = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: lift_types(),
+        node: .Service { origin: blood.NominalOrigin { a: 3, b: 2 }, ops: [], foreign: false },
+    }
+    let ev_svc = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: lift_types(),
+        node: .Service {
+            origin: blood.NominalOrigin { a: 3, b: 3 }, ops: [one_op], foreign: false,
+        },
+    }
+    let need_sig = lift_self_fn_sig([], [blood.SlotPath { slots: [0] }])
+    let two_need_sig = lift_self_fn_sig(
+        [], [blood.SlotPath { slots: [0] }, blood.SlotPath { slots: [1] }],
+    )
+    let fwd_need_sig = lift_self_fn_sig([], [blood.SlotPath { slots: [0], forwarded: true }])
+    let ok_need_envs: Vec<blood.Sigs> = [
+        lift_self_services_env(sub, need_sig.clone(), [foreign_svc.clone()]),
+        lift_self_services_env(sub, need_sig.clone(), [marker_svc.clone()]),
+        lift_self_services_env(sub, two_need_sig.clone(), [foreign_svc.clone(), marker_svc]),
+    ]
+    for env in ok_need_envs {
+        let lifted = lift_cfg(parent, rec, env, 0)?
+        assert lifted.env.slot == [0u32]
+        assert lifted.cfg.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+    }
+
+    // Fail closed with BadCallback on missing, generic, unresolved/forwarded/evidence-bearing
+    // needs, non-Fn, Lifted, or full slot table.
+    let gen_sig = lift_self_fn_sig([blood.SigGeneric { bounds: [] }], [])
+    let none_edge_env = lift_self_env(sub, need_sig.clone(), [])
+    none_edge_env.edges[0] = [.None]
+    let st_sig = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: lift_types(),
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 1, b: 2 }, fields: [], ownership: .Affine,
+        },
+    }
+    let lifted_sub = blood.DefSubject.Lifted { parent, ordinal: 9 }
+    let max_slots = std.u16.MAX.to_u64() + 1
+    assert blood.slot_rows_ok(max_slots) && !blood.slot_rows_ok(max_slots + 1)
+    let full_env = blood.Sigs {
+        lineages: [blood.DefSubject.Definition { hi: 0, lo: 1 }, sub],
+        slot: Vec.filled(max_slots, 0u32),
+        defs: [blood.Hash { a: 1, b: 0, c: 0, d: 0 }, blood.Hash { a: 42, b: 0, c: 0, d: 0 }],
+        sigs: [plain_sig.clone(), plain_sig.clone()],
+        edges: [[], []],
+    }
+    let bad_cases: Vec<(blood.Hash, blood.Sigs)> = [
+        (parent, blood.Sigs.empty()),
+        (parent, lift_self_env(sub, gen_sig, [])),
+        (parent, lift_self_env(sub, need_sig.clone(), [])),
+        (parent, none_edge_env),
+        (parent, lift_self_services_env(sub, fwd_need_sig, [foreign_svc.clone()])),
+        (parent, lift_self_services_env(sub, need_sig, [ev_svc.clone()])),
+        (parent, lift_self_services_env(sub, two_need_sig, [foreign_svc, ev_svc])),
+        (parent, lift_self_env(sub, st_sig, [])),
+        (blood.DefSubject.id(lifted_sub), lift_self_env(lifted_sub, plain_sig, [])),
+        (parent, full_env),
+    ]
+    for i in 0..bad_cases.len() {
+        let (pid, env) = bad_cases[i]
+        let refused = try { let _ = lift_cfg(pid, rec, env, 0)?; false } catch {
+            blood.Unsupported { feature, .. } => feature is .Link(.BadCallback)
+        }
+        assert refused
+    }
 }

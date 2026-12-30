@@ -2,8 +2,8 @@
 /// All inferred closure snippets stay inside string literals for pinned seed compatibility.
 namespace blood.check;
 
-priv fn cci_seal_status(src: str) -> str {
-    try { let _ = seal_check_last(src)?; "ok" } catch {
+priv fn cci_seal_status(src: str, std_rows: Vec<u64> = []) -> str {
+    try { let _ = seal_check_last(src, std_rows)?; "ok" } catch {
         blood.Rejected { diags } => {
             if diags.len() == 0 { return "rej:empty" }
             let c = diags[0].code.name()
@@ -21,7 +21,7 @@ priv fn cci_k2_status(src: str, entry: str) -> str { cci_k2_status_std(false, sr
 priv fn cci_k2_status_std(with_discard: bool, src: str, entry: str) -> str {
     let rt = "${COERCE_EQ_E2E_RT}\nfn str_slice_v2(s: str, start: u64, end: u64, borrowed: bool, site: u64) -> str { \"\" }\n"
     let std_files: Vec<(str, str)> = [("rt.blood", rt)]
-    if with_discard { std_files.push(("discard.blood", "namespace std;\npub trait Discard {}\n")) }
+    if with_discard { std_files.push(("discard.blood", "namespace std;\npub trait Discard {}\npub trait Storable {}\n")) }
     try { "ok:${check_k2_run(std_files, src, entry, 400000)?}" } catch {
         blood.drive.CloseFault.Check { fault } => match fault.why {
             blood.drive.Why.Rejected { diags } => if diags.len() != 0 {
@@ -51,11 +51,11 @@ priv fn cci_k2_status_std(with_discard: bool, src: str, entry: str) -> str {
     }
 }
 
-priv fn cci_check_table(head: str, rows: Vec<(str, str)>) -> str {
+priv fn cci_check_table(head: str, rows: Vec<(str, str)>, std_rows: Vec<u64> = []) -> str {
     let bad = ""
     for row in rows {
         let (src, want) = row
-        let got = cci_seal_status("$head$src")
+        let got = cci_seal_status("$head$src", std_rows)
         if !got.starts_with(want) { bad = "$bad\n$src => $got (want prefix $want)" }
     }
     bad
@@ -965,7 +965,7 @@ fn apply_move_rev<T: ?std.Discard, U: ?std.Discard>(f: |move T| -> U, move x: T)
 fn apply_mut<T>(mut x: T, f: |mut T| -> ()) { f(mut x) }
 fn apply2_rev<A, B, R>(f: |move A, B| -> R, move a: A, b: B) -> R { f(move a, b) }
 fn run<R>(f: || -> R) -> R { f() }
-fn pipe2<B, C>(f: |move B| -> C, g: |move u64| -> B) -> C { f(g(4u64)) }
+fn pipe2<B: std.Storable, C>(f: |move B| -> C, g: |move u64| -> B) -> C { f(g(4u64)) }
 fn caller_generic<T: Score>(x: T) -> u64 { apply_rev(score_of, x) }
 pub fn entry() -> u64 {
     let a = apply_m(3u64, id)

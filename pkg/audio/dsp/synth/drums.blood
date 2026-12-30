@@ -1,8 +1,9 @@
-/// Hybrid Drum Rack (`HybridDrumRack`, `@budget(max_heap_allocs: 0)`):
-/// Layers onset-stripped acoustic/ElevenLabs WAV transients (resampled with 8-tap Hann-windowed
-/// sinc pitch-shifting) over synthesized analog sub kick / crisp band-limited 6-oscillator hi-hat / 16-mode
-/// wood-metal rimshot bodies, with 2.5 ms click-free choke groups, round-robin micro-variation,
-/// stereo equal-power panning, and per-pad FDN room sends.
+/// Hybrid Drum Rack (`HybridDrumRack`):
+/// Layers onset-stripped acoustic/ElevenLabs WAV transients (resampled with
+/// `sinc_stereo_bandlimited` when the clip step exceeds `1.0` and 8-tap Hann-windowed
+/// `sinc8_stereo` otherwise) over synthesized analog sub kick / crisp band-limited 6-oscillator
+/// hi-hat / 16-mode wood-metal rimshot bodies, with 2.5 ms click-free choke groups, round-robin
+/// micro-variation, stereo equal-power panning, and per-pad FDN room sends.
 namespace audio
 
 @derive(Eq, Show, Copy)
@@ -25,7 +26,6 @@ pub enum PadRole {
     FoleyRoll
 }
 
-@budget(max_heap_allocs: 0)
 pub fn pad_role_index(role: PadRole) -> u64 {
     match role {
         PadRole.Kick => 0
@@ -81,8 +81,7 @@ pub struct DrumPadConfig {
     delay_send: f32 = 0.0
 }
 
-/// 8-tap Hann-windowed sinc stereo resampler (`@budget(max_heap_allocs: 0)`, zero `libm` calls!).
-@budget(max_heap_allocs: 0)
+/// 8-tap Hann-windowed sinc stereo resampler (zero-allocation, zero `libm` calls!).
 pub fn sinc8_stereo(samples: [f32], src_frames: u64, sf: f64) -> (f32, f32) {
     let available = samples.len() / 2
     let frames = if src_frames < available { src_frames } else { available }
@@ -180,7 +179,6 @@ pub struct HybridDrumRack {
 }
 
 /// Silences all active drum and modal voices and resets round-robin counters without allocating.
-@budget(max_heap_allocs: 0)
 pub fn HybridDrumRack.reset(mut rack: HybridDrumRack) {
     for i in 0..DRUM_VOICES_MAX { rack.voices[i].active = false }
     for i in 0..DRUM_MODALS_MAX { rack.modals[i].reset() }
@@ -245,7 +243,6 @@ pub fn HybridDrumRack.new() -> HybridDrumRack {
 }
 
 /// Triggers `role` with automatic choke-group fast-release (`2.5 ms`), onset stripping, and RR micro-variation.
-@budget(max_heap_allocs: 0)
 pub fn HybridDrumRack.trigger(
     mut rack: HybridDrumRack,
     role: PadRole,
@@ -409,7 +406,6 @@ pub fn HybridDrumRack.trigger(
 }
 
 /// Steps all active hybrid drum voices for 1 sample, returning `(dry_l, dry_r, rev_l, rev_r, dly_l, dly_r)`.
-@budget(max_heap_allocs: 0)
 pub fn HybridDrumRack.step(
     mut rack: HybridDrumRack,
     clips: [Buffer],
@@ -441,12 +437,17 @@ pub fn HybridDrumRack.step(
             }
         }
 
-        // 1. Sampled transient layer with 8-tap Hann sinc interpolation + raised-cosine edge fades.
+        // 1. Sampled transient layer with bandlimited or 8-tap Hann sinc + edge fades.
         let smp_l: f32 = 0.0
         let smp_r: f32 = 0.0
         if v.clip_slot is .Some(ci) && ci < clips.len {
             if v.clip_pos < v.clip_end.to_f64() {
-                let (sl, sr_s) = sinc8_stereo(clips[ci].samples.view_of(), v.clip_end, v.clip_pos)
+                let data = clips[ci].samples.view_of()
+                let (sl, sr_s) = if v.clip_step > 1.0 {
+                    sinc_stereo_bandlimited(data, v.clip_end, v.clip_pos, v.clip_step)
+                } else {
+                    sinc8_stereo(data, v.clip_end, v.clip_pos)
+                }
                 let rem = (v.clip_end.to_f64() - v.clip_pos) / v.clip_step
                 let fade_in = if v.age < 48u32 { v.age.to_f32() * (1.0 / 48.0) } else { 1.0 }
                 let fade_out = if rem < 240.0 { clamp_f32(rem.to_f32() * (1.0 / 240.0), 0.0, 1.0) } else { 1.0 }

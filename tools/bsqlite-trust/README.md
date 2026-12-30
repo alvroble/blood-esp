@@ -153,7 +153,7 @@ sampled crashed disk dumps via `--dump-dir`):
 
 - **DST-2 (`dst_model.blood`)**: randomized multi-epoch crash and fault
   state-machine driven by `std.Tape`, `verify.SwarmMask`, `verify.ReachTracker`
-  (22 `sometimes` sites), and `verify.ShrinkCursor`. Covers `INSERT`,
+  (22 `sometimes` sites), and `std.tape.ShrinkCursor`. Covers `INSERT`,
   `INSERT OR REPLACE`, `UPDATE`, `DELETE` (including 4.5 KiB overflow payloads),
   `BEGIN`/`COMMIT`/`ROLLBACK`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`,
   `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`FULL`, plus
@@ -212,6 +212,25 @@ Options: `--suite dst2|dst3|all`, `--epochs N`, `--steps N`, `--seed U64`,
 0-hit site) when `--epochs >= 20` and neither `--only-epoch` nor
 `--selftest-drop-sync` is set. `fault_eio`, `fault_enospc`, and `fault_eintr`
 are tracked separately (alongside `fault_eio_or_enospc`).
+
+## Interop, crash, and ACID oracle
+
+`tools/bsqlite-trust/oracle/` holds the standalone SQLite interop and crash
+oracle (`acid.sh`, driving the pure-Blood `bsqlite.acid` package in
+`oracle/acid/` inside a disposable workspace like `dst_pkg` and `fuzz_pkg`),
+plus the query lists (`queries.txt`, `wal_queries.txt`) and `sqlite.pin`.
+The WAL/query oracle (`gen-oracle`, `oracle [--wal]`), pinned SQLite fetcher
+(`fetch-oracle`), and Linux sync-count check (`sync`) live in
+`blood-dev bsqlite-trust` (see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
+`acid.sh`, `fetch-oracle`, and `sync` read the pinned SQLite
+release (version, amalgamation name, SHA-256,
+`sqlite3.c` SHA3-256, and source ID) from `oracle/sqlite.pin`;
+`gen-oracle` and `oracle` invoke `sqlite3` from `PATH`.
+
+```sh
+sh tools/bsqlite-trust/oracle/acid.sh --build-only
+sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3
+```
 
 ## Runner (`nightly.sh`) and CI
 

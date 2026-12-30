@@ -1,4 +1,4 @@
-/// Outside-judge Wasm32 `PtrWidth.B32` `i32` GEP index & `!range` optimization tests (Wave 3c + #307):
+/// Outside-judge Wasm32 `PtrWidth.B32` `i32` GEP index & `!range` optimization tests (#307):
 /// - Verifies `PtrWidth.B32` emits `i64` bounds checks strictly before `trunc i64 ... to i32` + `i32` GEP
 /// - Verifies a variable `i32` element index uses plain `getelementptr` on `PtrWidth.B32` (omitting
 ///   `inbounds`, whose signed `i32` index reading makes `>= 2 GiB` byte offsets `poison`, and omitting
@@ -337,7 +337,7 @@ test "Wasm32 PtrWidth.B32 emits i32 GEPs after i64 bounds checks and !range on n
     // 3. Array indexing & MakeArrayRepeat: i32 GEPs & i32 repeat loop on B32, i64 on B64
     let a32 = gep_emit_def(w32.clone(), 3)?
     assert a32.contains("phi i32 [ 0, %arr_pre_") && a32.contains("icmp ult i32 %ari_") && a32.contains("add nuw i32 %ari_")
-    assert a32.contains("getelementptr [16 x i8], ptr %areg_2, i32 0, i32 %ari_")
+    assert a32.contains("getelementptr [16 x i8], ptr %slot_2, i32 0, i32 %ari_")
     assert a32.contains("icmp uge i64 %r_0, 64")
     assert a32.contains("trunc i64 %r_0 to i32")
     assert a32.contains("getelementptr [64 x i8], ptr %arg_0, i32 0, i32 %gepi_a_")
@@ -377,16 +377,16 @@ test "Wasm32 PtrWidth.B32 emits i32 GEPs after i64 bounds checks and !range on n
 test "ESP32 targets load the length of a non-ZST slice or buf as i32, and Wasm32 does not" {
     for t in [LlvmTarget.Riscv32Esp32C3, LlvmTarget.Riscv32Esp32P4, LlvmTarget.XtensaEsp32S3] {
         let w = gep_probe_module("${target_profile(t).triple()}")
-        let sl = gep_emit_def(w.clone(), 0)?
+        let sl = gep_emit_def(w, 0)?
         assert sl.contains("%sll_0.w = load i32, ptr %sllp_0, align 8\n  %sll_0 = zext i32 %sll_0.w to i64")
-        let bf = gep_emit_def(w.clone(), 4)?
+        let bf = gep_emit_def(w, 4)?
         assert bf.contains("%bf0_l.w = load i32, ptr %bf0_lp, align 8\n  %bf0_l = zext i32 %bf0_l.w to i64")
         // A zero-sized element takes no memory, so its length can pass 2^32 and stays 64 bits.
         let zst = gep_emit_def(w, 5)?
         assert !zst.contains("load i32, ptr %sllp_")
     }
     let wasm = gep_probe_module("wasm32-unknown-unknown")
-    for d in [0u32, 4u32, 5u32, 6u32] { assert !gep_emit_def(wasm.clone(), d)?.contains(".w = load i32") }
+    for d in [0u32, 4u32, 5u32, 6u32] { assert !gep_emit_def(wasm, d)?.contains(".w = load i32") }
 }
 
 test "clang-23 wasm32 -O3 -msimd128 -S: idx = 0x1_0000_0000 (>= 2^32) still traps before i32 GEP" {
@@ -443,7 +443,8 @@ test "clang-23 wasm32 -O3 -msimd128 -S: hot byte and gather loops emit clean i32
         assert ub_count(asm_gather, "i64.extend_i32_u") == 0
         assert ub_count(asm_gather, "i32.wrap_i64") <= 1
 
-        // Construct the exact pre-Wave-3c baseline IR (strip !range metadata) and verify our optimized output is strictly tighter!
+        // Construct the baseline IR (strip !range metadata) and verify the
+        // optimized output is strictly tighter.
         let ir_base = std.text.replace(ir_gather, ", !range !{i64 0, i64 4294967296}", "")
         let asm_base = gep_clang_asm(cc.clone(), "wasm32-unknown-unknown", ir_base)?
         assert ub_count(asm_base, "i64.extend_i32_u") > 0

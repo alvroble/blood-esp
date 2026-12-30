@@ -66,10 +66,10 @@ priv fn srv_padding(src: [u8], body: HsReader) fails { RuleBroken } {
     }
 }
 
-@derive(Copy)
 priv struct ServerShares {
     priv x25519: Option<HsReader> = .None
     priv p256: Option<HsReader> = .None
+    priv p384: Option<HsReader> = .None
 }
 
 /// RFC 8446 §4.2.8. Shares form an ordered subset of supported_groups. Keep one
@@ -105,6 +105,9 @@ priv fn srv_read_shares(src: [u8], body: HsReader, offered: HsReader, retrying: 
         } else if group == Group.Secp256r1.code() {
             if hs_left(share) != Group.Secp256r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
             shares.p256 = .Some(share)
+        } else if group == Group.Secp384r1.code() {
+            if hs_left(share) != Group.Secp384r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.p384 = .Some(share)
         }
     }
     shares
@@ -332,14 +335,14 @@ priv fn srv_choose_suite(cfg: SharedServerConfig, offered: [bool; 3]) -> CipherS
 
 /// Pick the first configured share. Save the first mutually supported group for a
 /// HelloRetryRequest only if the client supplied no usable share.
-priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
+priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, supported_384: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
     let configured: [Group] = if cfg.groups.len() == 0 { GROUPS } else { cfg.groups }
     let retry: Option<Group> = .None
     for group in configured {
         let (supported, share) = match group {
             .X25519 => (supported_x, shares.x25519)
             .Secp256r1 => (supported_p, shares.p256)
-            .Secp384r1 => (false, Option<HsReader>.None)
+            .Secp384r1 => (supported_384, shares.p384)
         }
         if !supported { continue }
         if share is .Some(_) { return (group, share) }
@@ -354,9 +357,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let retrying = retry is .Some(_)
     if msg.len < 4 || msg[0] != HS_CLIENT_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
     let r: HsReader = hs_body(msg)
-    // RFC 8446 §4.2.1: ignore ClientHello.legacy_version when supported_versions is present;
-    // missing supported_versions or lists without TLS 1.3 (0x0304) fail VersionDowngrade below.
-    let _legacy_version: u16 = hs_u16(mut r, msg)?
+    let legacy_version: u16 = hs_u16(mut r, msg)?
     let _random: u64 = hs_take(mut r, 32)?
     let session: HsReader = hs_vec(mut r, msg, 1)?
     if hs_left(session) > 32 { fail RuleBroken { rule: Rule.Decode } }
@@ -371,6 +372,10 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     if hs_left(r) == 0 { fail RuleBroken { rule: Rule.VersionDowngrade } }
     let exts: HsReader = hs_vec(mut r, msg, 2)?
     hs_done(r)?
+    // RFC 8446 §D.5 forbids sending legacy_version 0x0300 (SSL 3.0) or lower and requires a
+    // protocol_version alert on 0x0300; reject 0x0300 and lower once outer framing parses, even
+    // when supported_versions offers TLS 1.3. Above 0x0300, §4.2.1 uses supported_versions alone.
+    if legacy_version <= 0x0300 { fail RuleBroken { rule: .VersionDowngrade } }
     let exts_init: HsReader = exts
     let psk_body: Option<HsReader> = .None
 
@@ -384,6 +389,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let offered_groups: Option<HsReader> = .None
     let supported_x: bool = false
     let supported_p: bool = false
+    let supported_384: bool = false
     let signatures: bool = false
     let schemes: ServerSchemes = ServerSchemes {}
     let share_body: Option<HsReader> = .None
@@ -414,6 +420,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
                     let group = hs_u16(mut list, msg)?
                     if group == Group.X25519.code() { supported_x = true }
                     if group == Group.Secp256r1.code() { supported_p = true }
+                    if group == Group.Secp384r1.code() { supported_384 = true }
                 }
             }
             .Some(.SignatureAlgorithms) => {
@@ -469,7 +476,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     if psk_body is .Some(_) && !psk_modes { fail RuleBroken { rule: .MissingExtension } }
     if early_data && psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
     let suite = srv_choose_suite(cfg, offered)?
-    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, shares)?
+    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, supported_384, shares)?
     let save_fp: bool = retry is .None && share is .None
     let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, exts_init, fp_ext_len)? } else { [] }
     let psk_fingerprint: Vec<u8> = match psk_body {

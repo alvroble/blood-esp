@@ -1,3 +1,6 @@
+// Kernel: serial_int maps sign-folded i64 values to SQLite serial types via leading_zeros() and a packed 8-byte lane table.
+// Reference: pkg/bsqlite/tree_tests.blood#ref_serial_int
+// Test: pkg/bsqlite/tree_tests.blood#serial_int and tr_int_width match SQLite integer serial boundaries
 namespace bsqlite;
 
 // The one tree editor's typed coordinates, cursor and mutation entry. A cursor
@@ -32,7 +35,11 @@ priv struct Walk {
 priv enum ChangeKind { Add, Remove, Replace }
 @derive(Copy)
 priv enum Change {
-    Add(Key, [u8]), Remove(Key), Replace(Key, [u8]),
+    Add(Key, [u8]),
+    AddOverflow(view WriteRow),
+    Remove(Key),
+    Replace(Key, [u8]),
+    ReplaceOverflow(view WriteRow),
 }
 priv struct Encoded {
     priv bytes: std.bytes.Bytes, priv offsets: Vec<u32>, priv ops: Vec<Op>,
@@ -80,18 +87,6 @@ priv fn empty_rowid_hit() -> RowidHit {
     }
 }
 
-@inline
-priv fn tr_tag_eq(a: Tag, b: Tag) -> bool {
-    if a.page.raw != b.page.raw { return false }
-    match (a.version, b.version) {
-        (.Private(x), .Private(y)) => x.raw == y.raw,
-        (.Main(x), .Main(y)) => x.raw == y.raw,
-        (.Wal(x1, x2), .Wal(y1, y2)) => x1.raw == y1.raw && x2.raw == y2.raw,
-        (.Virtual(x), .Virtual(y)) => x.raw == y.raw,
-        (.Hot(x1, x2), .Hot(y1, y2)) => x1.raw == y1.raw && x2 == y2,
-        _ => false,
-    }
-}
 /// Reusable mutation scratch. cell holds the staged stored cell of the change in
 /// flight (no child prefix), independent of out, which receives node images
 /// and local edit programs.
@@ -183,12 +178,6 @@ priv fn encode_varint(v: u64) -> ([u8; 9], u64) {
 
 /// Appends v as a SQLite varint. Negative rowids arrive as their two's-complement u64,
 /// so they take the full nine bytes and are read back as negative by the format decoder.
-priv fn push_varint(mut out: Vec<u8>, v: u64) {
-    let (buf, n) = encode_varint(v)
-    for i in 0..n { out.push(buf[i]) }
-}
-
-/// push_varint into a byte buffer.
 @inline
 priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
     if v < 0x80 { out.push_byte(v.to_u8()); return }
@@ -197,32 +186,21 @@ priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
     out.push_bytes(buf[0..n])
 }
 
-priv fn push_be32(mut out: std.bytes.Bytes, v: u32) {
-    out.push_u32_be(v)
-}
-
 /// The narrowest serial type for an integer, with the constants 8 and 9 for 0 and 1.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn serial_int(i: i64) -> u64 {
-    if i == 0 { 8 }
-    else if i == 1 { 9 }
-    else if i >= -128 && i <= 127 { 1 }
-    else if i >= -32768 && i <= 32767 { 2 }
-    else if i >= -8_388_608 && i <= 8_388_607 { 3 }
-    else if i >= -2_147_483_648 && i <= 2_147_483_647 { 4 }
-    else if i >= -140_737_488_355_328 && i <= 140_737_488_355_327 { 5 }
-    else { 6 }
+    let u = i.to_u64()
+    if u <= 1 { return 8 + u }
+    // Fold negatives with bitwise NOT so bit 63 is 0 and leading_zeros() is in 1..=64.
+    // Byte lanes 0..=7 map (lz - 1) / 8 (8..=1 needed bytes) to serial 6,6,5,5,4,3,2,1.
+    let mag = (i ^ (i >> 63)).to_u64()
+    let sh = (mag.leading_zeros() - 1) & 0x38
+    (0x0102_0304_0505_0606u64 >> sh) & 0xff
 }
 
 @inline(always)
 priv fn tr_int_width(t: u64) -> u64 {
-    if t == 1 { 1 }
-    else if t == 2 { 2 }
-    else if t == 3 { 3 }
-    else if t == 4 { 4 }
-    else if t == 5 { 6 }
-    else if t == 6 { 8 }
-    else { 0 }
+    if t <= 6 { serial_width_1b(t.to_u8()) } else { 0 }
 }
 
 @inline
@@ -295,8 +273,7 @@ priv fn serial_header_len(serials: u64) -> u64 {
 }
 
 @inline
-priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], serials: u64, body: u64, mut out: std.bytes.Bytes) {
-    let h = serial_header_len(serials)
+priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], h: u64, body: u64, mut out: std.bytes.Bytes) {
     out.reserve(h + body)
     put_varint(mut out, h)
     for i in 0..codes.len { put_varint(mut out, codes[i]) }
@@ -312,27 +289,55 @@ priv fn tr_emit_record(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64], 
     }
 }
 
+/// Fill `codes` with each slot's canonical serial type; return `(serial_bytes, body_bytes)`.
+@inline
+priv fn record_codes(vals: [OwnedVal], id: i64, slots: [Field], mut codes: [u64]) -> (u64, u64) fails { Error } {
+    let (serials, body) = (0u64, 0u64)
+    for i in 0..codes.len {
+        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
+        codes[i] = c; serials += varint_len(c); body += serial_len(c)?
+    }
+    (serials, body)
+}
+
+/// Return the canonical record header length when `header + body <= limit`.
+@inline(always)
+priv fn record_header_within(serials: u64, body: u64, limit: u64) -> Option<u64> {
+    if serials >= limit || body >= limit - serials || serials > std.u64.MAX - 9 { return .None }
+    let h = serial_header_len(serials)
+    if h > limit || body > limit - h { return .None }
+    .Some(h)
+}
+
+@inline
+priv fn emit_record_within(vals: [OwnedVal], id: i64, slots: [Field], codes: [u64],
+                           serials: u64, body: u64, limit: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(h) = record_header_within(serials, body, limit) else { return false }
+    tr_emit_record(vals, id, slots, codes, h, body, mut out)
+    true
+}
+
+/// Encode one canonical record into `out` (cleared first) when its total length is at most
+/// `limit`; otherwise return `false` without reserving `out`. Empty slots write every value.
+@inline
+priv fn put_record_within(vals: [OwnedVal], id: i64, slots: [Field], limit: u64,
+                          mut out: std.bytes.Bytes) -> bool fails { Error } {
+    out.clear()
+    let n = if slots.len == 0 { vals.len } else { slots.len }
+    if n <= 32 {
+        let codes = [0u64; 32]
+        let (serials, body) = record_codes(vals, id, slots, mut codes[0..n])?
+        return emit_record_within(vals, id, slots, codes[0..n], serials, body, limit, mut out)
+    }
+    let codes: Vec<u64> = Vec.filled(n, 0u64)
+    let (serials, body) = record_codes(vals, id, slots, mut codes.view_of_mut())?
+    emit_record_within(vals, id, slots, codes.view_of(), serials, body, limit, mut out)
+}
+
 /// Encode one canonical record into out (cleared first). Empty slots write every value
 /// in order.
 priv fn put_record(vals: [OwnedVal], id: i64, slots: [Field], mut out: std.bytes.Bytes) fails { Error } {
-    out.clear()
-    let n = if slots.len == 0 { vals.len } else { slots.len }
-    let (serials, body) = (0u64, 0u64)
-    if n <= 32 {
-        let codes = [0u64; 32]
-        for i in 0..n {
-            let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-            codes[i] = c; serials += varint_len(c); body += serial_len(c)?
-        }
-        tr_emit_record(vals, id, slots, codes[0..n], serials, body, mut out)
-        return
-    }
-    let codes: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        let c = tr_code(vals, id, tr_field(vals, slots, i)?)?
-        codes.push(c); serials += varint_len(c); body += serial_len(c)?
-    }
-    tr_emit_record(vals, id, slots, codes.view_of(), serials, body, mut out)
+    if !put_record_within(vals, id, slots, std.u64.MAX, mut out)? { fail Error.ResourceLimit }
 }
 
 /// put_record of an index entry (key, rowid) whose key is an integer or NULL.
@@ -350,12 +355,4 @@ priv fn put_index_int_record(key: Option<i64>, rowid: i64, mut out: std.bytes.By
 
 priv fn encode_record_into(row: WriteRow, slots: [Field], mut out: Encoded) fails { Error } {
     put_record(row.vals.view_of(), row.id, slots, mut out.bytes)?
-}
-
-/// Apply a Patch.Program to a page image held outside the pool, with the same
-/// whole-plan validation as patch_page: no operation runs unless all are in [low, end).
-priv fn run_program(mut page: std.bytes.Bytes, low: u64, end: u64, ops: [Op], src: [u8]) fails { Error } {
-    if end > page.len() { fail Error.Corrupt }
-    for op in ops { check_op(op, src.len, low, end)? }
-    for op in ops { run_op(mut page, 0, op, src) }
 }

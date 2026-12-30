@@ -10,9 +10,14 @@ priv struct LayoutState {
     priv constants: MathConstants
     priv base_size: f32
     priv items: Vec<PlacedItem>
+    priv item_colors: Vec<Option<Color>>
+    priv current_color: Option<Color>
+    priv phantom_depth: u64
     priv depth: u64
     priv visits: u64
     priv min_overlap: f32
+    priv max_items: u64
+    priv max_matrix_cells: u64
 }
 
 @derive(Copy)
@@ -40,15 +45,15 @@ priv struct LayoutRowChild {
 }
 
 /// Lays out a parsed `MathDoc` into baseline-relative y-up display primitives using `metrics`.
-pub fn layout<M: MathMetrics>(doc: MathDoc, options: LayoutOptions, metrics: M) -> MathBox fails { LayoutError } {
-    if !std.f32.is_finite(options.font_size) || options.font_size <= 0.0 || options.font_size > MAX_FONT_SIZE {
-        fail LayoutError { kind: .InvalidFontSize }
-    }
-    if doc.nodes.len() > MAX_NODES || doc.children.len() > MAX_LIST_CHILDREN || doc.text.len() > MAX_INPUT_BYTES {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    if doc.tables.len() > MAX_NODES || doc.columns.len() > MAX_LIST_CHILDREN || doc.row_gaps.len() > MAX_LIST_CHILDREN || doc.row_rules.len() > MAX_LIST_CHILDREN {
-        fail LayoutError { kind: .LimitExceeded }
+pub fn layout<M: MathMetrics>(doc: MathDoc, options: LayoutOptions, metrics: M, limits: Limits = Limits {}) -> MathBox fails { LayoutError } {
+    let bad_size = !std.f32.is_finite(options.font_size) || options.font_size <= 0.0 || options.font_size > MAX_FONT_SIZE
+    layout_fail_if(bad_size, .InvalidFontSize)?
+    let clamped = limits.clamped()
+    let over_doc = doc.nodes.len() > clamped.max_nodes || doc.children.len() > clamped.max_list_children || doc.text.len() > clamped.max_input_bytes
+    let over_tables = doc.tables.len() > clamped.max_nodes || doc.columns.len() > clamped.max_list_children || doc.row_gaps.len() > clamped.max_list_children || doc.row_rules.len() > clamped.max_list_children
+    layout_fail_if(over_doc || over_tables, .LimitExceeded)?
+    if doc.tag is .Some(tag) {
+        let _ = layout_check_text_span(doc.text, tag.span)?
     }
     let constants = MathMetrics.constants(metrics)
     layout_validate_constants(constants)?
@@ -60,9 +65,14 @@ pub fn layout<M: MathMetrics>(doc: MathDoc, options: LayoutOptions, metrics: M) 
         constants,
         base_size: options.font_size,
         items: init_items,
+        item_colors: [],
+        current_color: .None,
+        phantom_depth: 0,
         depth: 0,
         visits: 0,
         min_overlap,
+        max_items: clamped.max_items,
+        max_matrix_cells: clamped.max_matrix_cells,
     }
 
     let root_style = StyleState.from_mode(options.mode)
@@ -73,20 +83,26 @@ pub fn layout<M: MathMetrics>(doc: MathDoc, options: LayoutOptions, metrics: M) 
     let width = layout_nonneg(finished_root.width)?
     let height = layout_nonneg(root.height)?
     let depth = layout_nonneg(root.depth)?
-    if width > MAX_LOGICAL_DIM || height > MAX_LOGICAL_DIM || depth > MAX_LOGICAL_DIM {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if(width > MAX_LOGICAL_DIM || height > MAX_LOGICAL_DIM || depth > MAX_LOGICAL_DIM, .LimitExceeded)?
 
-    let LayoutState { items, .. } = move state
-    layout_validate_final_items(items)?
-    let out_text: str = doc.text.clone()
-    MathBox { width, height, depth, axis, items, text: out_text }
+    let LayoutState { items, item_colors, .. } = move state
+    for i in 0..items.len() {
+        layout_check_item_finite(items[i])?
+    }
+    MathBox { width, height, depth, axis, items, text: doc.text.clone(), item_colors, tag: doc.tag }
+}
+
+@inline(always)
+priv fn layout_fail_if(cond: bool, kind: LayoutErrorKind) fails { LayoutError } {
+    if cond { fail LayoutError { kind } }
 }
 
 priv fn layout_check_finite(x: f32) fails { LayoutError } {
-    if !std.f32.is_finite(x) {
-        fail LayoutError { kind: .NonFinite }
-    }
+    layout_fail_if(!std.f32.is_finite(x), .NonFinite)?
+}
+
+priv fn layout_check_delimiter_cp(cp: u32) fails { LayoutError } {
+    layout_fail_if(cp != 0 && !is_unicode_scalar(cp), .InvalidDocument)?
 }
 
 priv fn layout_nonneg(x: f32) -> f32 fails { LayoutError } {
@@ -130,9 +146,7 @@ priv fn layout_clamped_ratio(num: f32, denom: f32, cap: f32) -> f32 {
 priv fn layout_validate_constants(c: MathConstants) fails { LayoutError } {
     layout_check_finite(c.script_scale)?
     layout_check_finite(c.script_script_scale)?
-    if c.script_scale <= 0.0 || c.script_script_scale <= 0.0 {
-        fail LayoutError { kind: .InvalidFontSize }
-    }
+    layout_fail_if(c.script_scale <= 0.0 || c.script_script_scale <= 0.0, .InvalidFontSize)?
     layout_check_finite(c.delimited_sub_formula_min_height)?
     layout_check_finite(c.display_operator_min_height)?
     layout_check_finite(c.math_leading)?
@@ -181,24 +195,41 @@ priv fn layout_validate_glyph_metrics(gm: GlyphMetrics) fails { LayoutError } {
     layout_check_finite(gm.accent_attachment)?
 }
 
-priv fn layout_validate_text_metrics(tm: TextMetrics) fails { LayoutError } {
-    layout_check_finite(tm.width)?
-    layout_check_finite(tm.ascent)?
-    layout_check_finite(tm.descent)?
+priv fn layout_glyph_metrics<M: MathMetrics>(metrics: M, codepoint: u32) -> GlyphMetrics fails { LayoutError } {
+    let gm = MathMetrics.glyph_metrics(metrics, codepoint)
+    layout_validate_glyph_metrics(gm)?
+    gm
+}
+
+priv fn layout_glyph_metrics_by_id<M: MathMetrics>(
+    metrics: M,
+    glyph_id: u16,
+    fallback_cp: u32,
+) -> GlyphMetrics fails { LayoutError } {
+    let gm = MathMetrics.glyph_metrics_by_id(metrics, glyph_id, fallback_cp)
+    layout_validate_glyph_metrics(gm)?
+    gm
 }
 
 priv fn layout_style_size(style: MathStyle, state: LayoutState) -> f32 fails { LayoutError } {
     let scale = style_scale(style, state.constants)
     layout_check_finite(scale)?
-    if scale <= 0.0 {
-        fail LayoutError { kind: .InvalidFontSize }
-    }
+    layout_fail_if(scale <= 0.0, .InvalidFontSize)?
     let sz = state.base_size * scale
     layout_check_finite(sz)?
-    if sz <= 0.0 {
-        fail LayoutError { kind: .InvalidFontSize }
-    }
+    layout_fail_if(sz <= 0.0, .InvalidFontSize)?
     sz
+}
+
+priv fn layout_centered_box(
+    width: f32,
+    height: f32,
+    depth: f32,
+    start_item: u64,
+    end_item: u64,
+    kind: AtomKind,
+) -> LayoutBox {
+    LayoutBox { width, height, depth, accent_attachment: width * 0.5, start_item, end_item, kind }
 }
 
 priv fn layout_empty_box(at: u64, kind: AtomKind, is_space: bool) -> LayoutBox {
@@ -217,20 +248,12 @@ priv fn layout_empty_box(at: u64, kind: AtomKind, is_space: bool) -> LayoutBox {
 priv fn layout_space_box(mu: i32, sz: f32, start_item: u64) -> LayoutBox fails { LayoutError } {
     let w = mu.to_f32() * (sz / 18.0)
     layout_check_finite(w)?
-    LayoutBox {
-        width: w,
-        height: 0.0,
-        depth: 0.0,
-        is_space: true,
-        is_empty: true,
-        start_item,
-        end_item: start_item,
-    }
+    LayoutBox { width: w, ..layout_empty_box(start_item, .Ord, true) }
 }
 
 priv fn layout_check_item_finite(item: PlacedItem) fails { LayoutError } {
     match item {
-        .Glyph { x, y, size, .. } => {
+        .Glyph { x, y, size, .. } | .Text { x, y, size, .. } => {
             layout_check_finite(x)?
             layout_check_finite(y)?
             layout_check_finite(size)?
@@ -241,26 +264,28 @@ priv fn layout_check_item_finite(item: PlacedItem) fails { LayoutError } {
             layout_check_finite(width)?
             layout_check_finite(height)?
         }
-        .Text { x, y, size, .. } => {
-            layout_check_finite(x)?
-            layout_check_finite(y)?
-            layout_check_finite(size)?
+        .Line { x0, y0, x1, y1, thickness } => {
+            layout_check_finite(x0)?
+            layout_check_finite(y0)?
+            layout_check_finite(x1)?
+            layout_check_finite(y1)?
+            layout_check_finite(thickness)?
         }
     }
 }
 
 priv fn layout_push_item(mut state: LayoutState, item: PlacedItem) fails { LayoutError } {
-    if state.items.len() >= MAX_ITEMS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if(state.items.len() >= state.max_items, .LimitExceeded)?
     layout_check_item_finite(item)?
-    state.items.push(item)
-}
-
-priv fn layout_validate_final_items(items: Vec<PlacedItem>) fails { LayoutError } {
-    for i in 0..items.len() {
-        layout_check_item_finite(items[i])?
+    if state.phantom_depth == 0 {
+        if state.item_colors.len() > 0 {
+            state.item_colors.push(state.current_color)
+        } else if state.current_color is .Some {
+            state.item_colors = Vec.filled(state.items.len(), .None)
+            state.item_colors.push(state.current_color)
+        }
     }
+    state.items.push(item)
 }
 
 priv fn layout_translate(mut state: LayoutState, start: u64, end: u64, dx: f32, dy: f32) fails { LayoutError } {
@@ -282,6 +307,13 @@ priv fn layout_translate(mut state: LayoutState, start: u64, end: u64, dx: f32, 
                 width,
                 height,
             }
+            .Line { x0, y0, x1, y1, thickness } => PlacedItem.Line {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                thickness,
+            }
             .Text { x, y, size, byte_off, byte_len } => PlacedItem.Text {
                 x: x + dx,
                 y: y + dy,
@@ -296,21 +328,19 @@ priv fn layout_translate(mut state: LayoutState, start: u64, end: u64, dx: f32, 
 
 priv fn layout_read_node(doc: MathDoc, id: NodeId) -> Node fails { LayoutError } {
     let idx = id.raw.to_u64()
-    if idx >= doc.nodes.len() {
-        fail LayoutError { kind: .InvalidDocument }
-    }
+    layout_fail_if(idx >= doc.nodes.len(), .InvalidDocument)?
     doc.nodes[idx]
+}
+
+priv fn layout_peek_node(doc: MathDoc, id: NodeId, state: LayoutState) -> Node fails { LayoutError } {
+    layout_fail_if(state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS, .LimitExceeded)?
+    layout_read_node(doc, id)?
 }
 
 priv fn layout_check_range(children_len: u64, range: NodeRange) fails { LayoutError } {
     let start = range.start.to_u64()
     let len = range.len.to_u64()
-    if start > children_len || children_len - start < len {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    if len > MAX_LIST_CHILDREN {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if(start > children_len || children_len - start < len, .InvalidDocument)?
 }
 
 priv fn layout_node<M: MathMetrics>(
@@ -320,24 +350,10 @@ priv fn layout_node<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    let node = layout_read_node(doc, id)?
+    let node = layout_peek_node(doc, id, state)?
     state.visits += 1
     state.depth += 1
-    let res = layout_node_inner(doc, node, st, mut state, metrics)?
-    state.depth -= 1
-    res
-}
-
-priv fn layout_node_inner<M: MathMetrics>(
-    doc: MathDoc,
-    node: Node,
-    st: StyleState,
-    mut state: LayoutState,
-    metrics: M,
-) -> LayoutBox fails { LayoutError } {
+    defer { state.depth -= 1 }
     let sz = layout_style_size(st.style, state)?
     let start_item = state.items.len()
     match node {
@@ -347,9 +363,9 @@ priv fn layout_node_inner<M: MathMetrics>(
             let mu = if st.is_display() { display_mu } else { other_mu }
             layout_space_box(mu, sz, start_item)?
         }
-        .SetStyle { .. } => layout_empty_box(start_item, .Ord, true)
+        .SetStyle | .SetColor => layout_empty_box(start_item, .Ord, true)
         .Glyph { codepoint, kind, is_big_op, limits } => {
-            if !is_unicode_scalar(codepoint) { fail LayoutError { kind: .InvalidDocument } }
+            layout_fail_if(!is_unicode_scalar(codepoint), .InvalidDocument)?
             layout_glyph(codepoint, kind, is_big_op, limits, st, sz, start_item, mut state, metrics)?
         }
         .TextRun { span } => layout_text_run(doc, span, sz, start_item, mut state, metrics)?
@@ -380,9 +396,7 @@ priv fn layout_node_inner<M: MathMetrics>(
         }
         .Middle => fail LayoutError { kind: .InvalidDocument }
         .SizedDelimiter { codepoint, size, kind } => {
-            if codepoint != 0 && !is_unicode_scalar(codepoint) {
-                fail LayoutError { kind: .InvalidDocument }
-            }
+            layout_check_delimiter_cp(codepoint)?
             let factor: f32 = match size {
                 .Big => 1.2
                 .Large => 1.8
@@ -396,6 +410,19 @@ priv fn layout_node_inner<M: MathMetrics>(
             layout_single_delimiter(codepoint, target_h, axis, sz, kind, mut state, metrics)?
         }
         .Accent { kind, body } => layout_accent(doc, kind, body, st, sz, start_item, mut state, metrics)?
+        .ExtensibleArrow { direction, above, below } => {
+            layout_extensible_arrow(doc, direction, above, below, st, sz, start_item, mut state, metrics)?
+        }
+        .Phantom { kind, body } => layout_phantom(doc, kind, body, st, start_item, mut state, metrics)?
+        .Boxed { body } => layout_boxed(doc, body, st, sz, start_item, mut state, metrics)?
+        .Cancel { kind, body } => layout_cancel(doc, kind, body, st, sz, start_item, mut state, metrics)?
+        .Color { color: item_color, body } => {
+            let saved_color = state.current_color
+            state.current_color = .Some(item_color)
+            let inner = layout_node(doc, body, st, mut state, metrics)?
+            state.current_color = saved_color
+            inner
+        }
         .Matrix { kind, rows, cols, cells, table } => {
             layout_matrix(doc, kind, rows, cols, cells, table, st, sz, start_item, mut state, metrics)?
         }
@@ -424,15 +451,11 @@ priv fn layout_emit_variant_box(
     let w = layout_nonneg(vgm.advance * draw_sz)?
     let h_tot: f32 = if scaled { layout_nonneg(h_raw * scale)? } else { h_raw }
     let axis_pt = state.constants.axis_height * draw_sz
-    let asc: f32 = if vgm.has_exact_extents {
-        layout_nonneg(vgm.ascent * draw_sz)?
+    let (asc, desc) = if vgm.has_exact_extents {
+        (layout_nonneg(vgm.ascent * draw_sz)?, layout_nonneg(vgm.descent * draw_sz)?)
     } else {
-        layout_fmin(h_tot, layout_nonneg(h_tot * 0.5 + axis_pt)?)?
-    }
-    let desc: f32 = if vgm.has_exact_extents {
-        layout_nonneg(vgm.descent * draw_sz)?
-    } else {
-        layout_nonneg(h_tot - asc)?
+        let a = layout_fmin(h_tot, layout_nonneg(h_tot * 0.5 + axis_pt)?)?
+        (a, layout_nonneg(h_tot - a)?)
     }
     let ic = vgm.italic_correction * draw_sz
     let att = vgm.accent_attachment * draw_sz
@@ -451,8 +474,7 @@ priv fn layout_glyph<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    let gm = MathMetrics.glyph_metrics(metrics, codepoint)
-    layout_validate_glyph_metrics(gm)?
+    let gm = layout_glyph_metrics(metrics, codepoint)?
     if is_big_op && st.is_display() {
         let target_h = state.constants.display_operator_min_height * sz
         layout_check_finite(target_h)?
@@ -460,26 +482,25 @@ priv fn layout_glyph<M: MathMetrics>(
         let axis = state.constants.axis_height * sz
         let shift_y = axis - (stretched.height - stretched.depth) * 0.5
         layout_translate(mut state, stretched.start_item, stretched.end_item, 0.0, shift_y)?
-        let out_h = layout_nonneg(stretched.height + shift_y)?
-        let out_d = layout_nonneg(stretched.depth - shift_y)?
         return LayoutBox {
-            width: stretched.width,
-            height: out_h,
-            depth: out_d,
-            italic_correction: stretched.italic_correction,
-            accent_attachment: stretched.accent_attachment,
+            height: layout_nonneg(stretched.height + shift_y)?,
+            depth: layout_nonneg(stretched.depth - shift_y)?,
             is_single_glyph: true,
             is_big_op: true,
             default_limits: limits,
-            start_item: stretched.start_item,
-            end_item: stretched.end_item,
             kind: .Op,
+            ..stretched
         }
     }
     let w = layout_nonneg(gm.advance * sz)?
     let h = layout_nonneg(gm.ascent * sz)?
     let d = layout_nonneg(gm.descent * sz)?
     layout_emit_glyph_box(mut state, codepoint, gm.glyph_id, sz, w, h, d, gm.italic_correction * sz, gm.accent_attachment * sz, is_big_op, limits, start_item, kind)?
+}
+
+priv fn layout_check_text_span(text: str, span: TextSpan) -> view str from { text } fails { LayoutError } {
+    let start = span.start.to_u64()
+    std.text.get_view(text, start, start + span.len.to_u64()) ?? fail LayoutError { kind: .InvalidDocument }
 }
 
 priv fn layout_text_run<M: MathMetrics>(
@@ -490,37 +511,22 @@ priv fn layout_text_run<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    let start = span.start.to_u64()
-    let len = span.len.to_u64()
-    let text_len = doc.text.len()
-    if start > text_len || text_len - start < len {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    let end = start + len
-    if !doc.text.is_char_boundary(start) || !doc.text.is_char_boundary(end) {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    let tm = MathMetrics.text_metrics(metrics, doc.text[start..end])
-    layout_validate_text_metrics(tm)?
+    let run = layout_check_text_span(doc.text, span)?
+    let tm = MathMetrics.text_metrics(metrics, run)
+    layout_check_finite(tm.width)?
+    layout_check_finite(tm.ascent)?
+    layout_check_finite(tm.descent)?
     let w = layout_nonneg(tm.width * sz)?
     let h = layout_nonneg(tm.ascent * sz)?
     let d = layout_nonneg(tm.descent * sz)?
-    layout_push_item(mut state, PlacedItem.Text {
+    layout_push_item(mut state, .Text {
         x: 0.0,
         y: 0.0,
         size: sz,
         byte_off: span.start,
         byte_len: span.len,
     })?
-    LayoutBox {
-        width: w,
-        height: h,
-        depth: d,
-        accent_attachment: w * 0.5,
-        is_empty: len == 0,
-        start_item,
-        end_item: state.items.len(),
-    }
+    LayoutBox { is_empty: span.len == 0, ..layout_centered_box(w, h, d, start_item, state.items.len(), .Ord) }
 }
 
 @derive(Copy, Eq)
@@ -540,6 +546,7 @@ priv enum RowPlacement {
 priv struct MiddleSlot {
     priv index: u64
     priv codepoint: u32
+    priv color: Option<Color>
 }
 
 priv struct CollectedRow {
@@ -547,6 +554,11 @@ priv struct CollectedRow {
     priv middles: Vec<MiddleSlot>
     priv max_height: f32
     priv max_depth: f32
+}
+
+priv fn layout_charge_inline_visit(mut state: LayoutState) fails { LayoutError } {
+    layout_fail_if(state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS, .LimitExceeded)?
+    state.visits += 1
 }
 
 priv fn layout_collect_row<M: MathMetrics>(
@@ -565,6 +577,7 @@ priv fn layout_collect_row<M: MathMetrics>(
     let children: Vec<LayoutRowChild> = Vec.with_capacity(init_cap)
     let middles: Vec<MiddleSlot> = []
     let cur_style = st
+    let saved_color = state.current_color
     let max_height: f32 = 0.0
     let max_depth: f32 = 0.0
     for i in 0..r_len {
@@ -572,22 +585,18 @@ priv fn layout_collect_row<M: MathMetrics>(
         let child_node = layout_read_node(doc, child_id)?
         match child_node {
             .SetStyle { style } => {
-                if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
-                    fail LayoutError { kind: .LimitExceeded }
-                }
-                state.visits += 1
+                layout_charge_inline_visit(mut state)?
                 cur_style = StyleState { style, cramped: false }
             }
+            .SetColor { color: next_color } => {
+                layout_charge_inline_visit(mut state)?
+                state.current_color = .Some(next_color)
+            }
             .Middle { codepoint } if mode is .Delimited => {
-                if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
-                    fail LayoutError { kind: .LimitExceeded }
-                }
-                if codepoint != 0 && !is_unicode_scalar(codepoint) {
-                    fail LayoutError { kind: .InvalidDocument }
-                }
-                state.visits += 1
+                layout_charge_inline_visit(mut state)?
+                layout_check_delimiter_cp(codepoint)?
                 let child_sz = layout_style_size(cur_style.style, state)?
-                middles.push(MiddleSlot { index: children.len(), codepoint })
+                middles.push(MiddleSlot { index: children.len(), codepoint, color: state.current_color })
                 children.push(LayoutRowChild {
                     b: layout_empty_box(state.items.len(), .Ord, false),
                     kind: .Ord,
@@ -611,6 +620,7 @@ priv fn layout_collect_row<M: MathMetrics>(
             }
         }
     }
+    state.current_color = saved_color
     CollectedRow { children, middles, max_height, max_depth }
 }
 
@@ -648,6 +658,7 @@ priv fn layout_place_row_children(
     let has_prev = leading_ord
     let prev_kind = AtomKind.Ord
     let atom_count: u64 = 0
+    let all_empty = true
     let single_b = layout_empty_box(start_item, .Ord, false)
     let n_children = children.len()
     let next_ns: u64 = 0
@@ -699,6 +710,9 @@ priv fn layout_place_row_children(
         max_d = layout_fmax(max_d, ch_b.depth)?
         prev_kind = ch_kind
         has_prev = true
+        if !ch_b.is_empty || ch_b.start_item != ch_b.end_item || ch_b.width != 0.0 || ch_b.height != 0.0 || ch_b.depth != 0.0 {
+            all_empty = false
+        }
         if atom_count == 0 {
             single_b = LayoutBox { kind: ch_kind, ..ch_b }
         }
@@ -725,7 +739,7 @@ priv fn layout_place_row_children(
         accent_attachment: acc_att,
         is_single_glyph: if transparent { single_b.is_single_glyph } else { false },
         is_big_op: if transparent { single_b.is_big_op } else { false },
-        is_empty: atom_count == 0,
+        is_empty: all_empty,
         default_limits: if transparent { single_b.default_limits } else { LimitMode.Auto },
         start_item,
         end_item: state.items.len(),

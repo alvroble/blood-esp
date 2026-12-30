@@ -33,8 +33,9 @@ priv fn layout_scripts<M: MathMetrics>(
         .Limits => true
         .NoLimits => false
         .Auto => match base_box.default_limits {
+            .Limits => true
             .NoLimits => false
-            .Auto | .Limits => (base_box.kind is .Op) && st.is_display()
+            .Auto => (base_box.kind is .Op) && st.is_display()
         }
     }
     if use_limits {
@@ -169,32 +170,22 @@ priv fn layout_scripts_side(
         }
     }
 
-    if has_sup {
-        layout_translate(mut state, sup_box.start_item, sup_box.end_item, x_sup, u)?
-    }
-    if has_sub {
-        layout_translate(mut state, sub_box.start_item, sub_box.end_item, x_sub, 0.0 - v)?
-    }
-
     let right_edge: f32 = base_box.width
-    if has_sup {
-        right_edge = layout_fmax(right_edge, x_sup + sup_box.width)?
-    }
-    if has_sub {
-        right_edge = layout_fmax(right_edge, x_sub + sub_box.width)?
-    }
-    let width = layout_nonneg(right_edge + state.constants.space_after_script * sz)?
-
     let out_h: f32 = base_box.height
     let out_d: f32 = base_box.depth
     if has_sup {
+        layout_translate(mut state, sup_box.start_item, sup_box.end_item, x_sup, u)?
+        right_edge = layout_fmax(right_edge, x_sup + sup_box.width)?
         out_h = layout_fmax(out_h, u + sup_box.height)?
         out_d = layout_fmax(out_d, sup_box.depth - u)?
     }
     if has_sub {
+        layout_translate(mut state, sub_box.start_item, sub_box.end_item, x_sub, 0.0 - v)?
+        right_edge = layout_fmax(right_edge, x_sub + sub_box.width)?
         out_h = layout_fmax(out_h, sub_box.height - v)?
         out_d = layout_fmax(out_d, v + sub_box.depth)?
     }
+    let width = layout_nonneg(right_edge + state.constants.space_after_script * sz)?
 
     LayoutBox {
         width,
@@ -242,18 +233,13 @@ priv fn layout_frac<M: MathMetrics>(
     let den_box = layout_finish_box(layout_node(doc, den, st.denominator(), mut state, metrics)?)?
     let disp = st.is_display()
     let axis = state.constants.axis_height * sz
-    let theta = layout_fmax(0.01 * sz, state.constants.fraction_rule_thickness * sz)?
+    let theta = layout_rule_thickness(sz, state)?
     let rule_bot = axis - theta * 0.5
     let rule_top = axis + theta * 0.5
-    let num_shift_c = if disp {
-        state.constants.fraction_num_display_shift_up
+    let (num_shift_c, den_shift_c) = if disp {
+        (state.constants.fraction_num_display_shift_up, state.constants.fraction_den_display_shift_down)
     } else {
-        state.constants.fraction_num_shift_up
-    }
-    let den_shift_c = if disp {
-        state.constants.fraction_den_display_shift_down
-    } else {
-        state.constants.fraction_den_shift_down
+        (state.constants.fraction_num_shift_up, state.constants.fraction_den_shift_down)
     }
     let num_shift: f32 = num_shift_c * sz
     let den_shift: f32 = den_shift_c * sz
@@ -262,15 +248,10 @@ priv fn layout_frac<M: MathMetrics>(
 
     match rule {
         .Bar | .Continued => {
-            let num_gap_c = if disp {
-                state.constants.fraction_num_display_gap_min
+            let (num_gap_c, den_gap_c) = if disp {
+                (state.constants.fraction_num_display_gap_min, state.constants.fraction_den_display_gap_min)
             } else {
-                state.constants.fraction_num_gap_min
-            }
-            let den_gap_c = if disp {
-                state.constants.fraction_den_display_gap_min
-            } else {
-                state.constants.fraction_den_gap_min
+                (state.constants.fraction_num_gap_min, state.constants.fraction_den_gap_min)
             }
             let num_gap = num_gap_c * sz
             let den_gap = den_gap_c * sz
@@ -315,26 +296,13 @@ priv fn layout_frac<M: MathMetrics>(
 
     let content_h = layout_fmax(num_shift + num_box.height, (0.0 - den_shift) + den_box.height)?
     let content_d = layout_fmax(den_shift + den_box.depth, num_box.depth - num_shift)?
-    let out_h = if has_bar {
-        layout_push_item(mut state, PlacedItem.Rule { x: rule_x, y: rule_bot, width: rule_w, height: theta })?
-        layout_nonneg(layout_fmax(rule_top, content_h)?)?
+    let (out_h, out_d) = if has_bar {
+        layout_push_item(mut state, .Rule { x: rule_x, y: rule_bot, width: rule_w, height: theta })?
+        (layout_nonneg(layout_fmax(rule_top, content_h)?)?, layout_nonneg(layout_fmax(0.0 - rule_bot, content_d)?)?)
     } else {
-        layout_nonneg(content_h)?
+        (layout_nonneg(content_h)?, layout_nonneg(content_d)?)
     }
-    let out_d = if has_bar {
-        layout_nonneg(layout_fmax(0.0 - rule_bot, content_d)?)?
-    } else {
-        layout_nonneg(content_d)?
-    }
-    LayoutBox {
-        width: total_w,
-        height: out_h,
-        depth: out_d,
-        accent_attachment: total_w * 0.5,
-        start_item,
-        end_item: state.items.len(),
-        kind: .Inner,
-    }
+    layout_centered_box(total_w, out_h, out_d, start_item, state.items.len(), .Inner)
 }
 
 priv fn layout_stack<M: MathMetrics>(
@@ -381,8 +349,7 @@ priv fn layout_negate<M: MathMetrics>(
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
     let body_box = layout_finish_box(layout_node(doc, body, st, mut state, metrics)?)?
-    let gm = MathMetrics.glyph_metrics(metrics, 0x0338)
-    layout_validate_glyph_metrics(gm)?
+    let gm = layout_glyph_metrics(metrics, 0x0338)?
     let slash_w = layout_nonneg(gm.advance * sz)?
     let slash_asc = layout_nonneg(gm.ascent * sz)?
     let slash_desc = layout_nonneg(gm.descent * sz)?
@@ -408,15 +375,7 @@ priv fn layout_negate<M: MathMetrics>(
     let out_w = layout_nonneg(layout_fmax(body_box.width + body_shift, slash_x + slash_w)?)?
     let out_h = layout_nonneg(layout_fmax(body_box.height, slash_asc)?)?
     let out_d = layout_nonneg(layout_fmax(body_box.depth, slash_desc)?)?
-    LayoutBox {
-        width: out_w,
-        height: out_h,
-        depth: out_d,
-        accent_attachment: out_w * 0.5,
-        start_item,
-        end_item: state.items.len(),
-        kind: .Rel,
-    }
+    layout_centered_box(out_w, out_h, out_d, start_item, state.items.len(), .Rel)
 }
 
 priv fn layout_sqrt<M: MathMetrics>(
@@ -443,8 +402,7 @@ priv fn layout_sqrt<M: MathMetrics>(
     layout_check_finite(target_h)?
     layout_check_finite(extra_asc)?
 
-    let rad_gm = MathMetrics.glyph_metrics(metrics, 0x221A)
-    layout_validate_glyph_metrics(rad_gm)?
+    let rad_gm = layout_glyph_metrics(metrics, 0x221A)?
     let rad_box = layout_stretchy_vertical(0x221A, rad_gm.glyph_id, target_h, sz, false, mut state, metrics)?
     let rad_total = rad_box.height + rad_box.depth
     layout_check_finite(rad_total)?
@@ -483,14 +441,7 @@ priv fn layout_sqrt<M: MathMetrics>(
     layout_push_item(mut state, PlacedItem.Rule { x: body_x, y: rule_bot, width: rule_w, height: theta })?
 
     let total_w = layout_nonneg(layout_fmax(body_x + rule_w, deg_right)?)?
-    LayoutBox {
-        width: total_w,
-        height: layout_nonneg(out_h)?,
-        depth: layout_nonneg(out_d)?,
-        accent_attachment: total_w * 0.5,
-        start_item,
-        end_item: state.items.len(),
-    }
+    layout_centered_box(total_w, layout_nonneg(out_h)?, layout_nonneg(out_d)?, start_item, state.items.len(), .Ord)
 }
 
 priv fn layout_delimiter_target_height(height: f32, depth: f32, axis: f32, sz: f32) -> f32 fails { LayoutError } {
@@ -509,31 +460,15 @@ priv fn layout_single_delimiter<M: MathMetrics>(
 ) -> LayoutBox fails { LayoutError } {
     let start_item = state.items.len()
     if cp == 0 {
-        let null_space = layout_nonneg(0.12 * sz)?
-        return LayoutBox {
-            width: null_space,
-            height: 0.0,
-            depth: 0.0,
-            accent_attachment: null_space * 0.5,
-            start_item,
-            end_item: start_item,
-            kind,
-        }
+        return layout_centered_box(layout_nonneg(0.12 * sz)?, 0.0, 0.0, start_item, start_item, kind)
     }
-    let gm = MathMetrics.glyph_metrics(metrics, cp)
-    layout_validate_glyph_metrics(gm)?
+    let gm = layout_glyph_metrics(metrics, cp)?
     let db = layout_stretchy_vertical(cp, gm.glyph_id, target_h, sz, false, mut state, metrics)?
     let y_shift = axis - (db.height - db.depth) * 0.5
     layout_translate(mut state, db.start_item, db.end_item, 0.0, y_shift)?
-    LayoutBox {
-        width: db.width,
-        height: layout_nonneg(db.height + y_shift)?,
-        depth: layout_nonneg(db.depth - y_shift)?,
-        accent_attachment: db.width * 0.5,
-        start_item: db.start_item,
-        end_item: db.end_item,
-        kind,
-    }
+    let h = layout_nonneg(db.height + y_shift)?
+    let d = layout_nonneg(db.depth - y_shift)?
+    layout_centered_box(db.width, h, d, db.start_item, db.end_item, kind)
 }
 
 priv fn layout_wrap_delimiters_target<M: MathMetrics>(
@@ -558,15 +493,7 @@ priv fn layout_wrap_delimiters_target<M: MathMetrics>(
     let total_w = layout_nonneg(right_x + rb.width)?
     let out_h = layout_fmax(lb.height, layout_fmax(body_box.height, rb.height)?)?
     let out_d = layout_fmax(lb.depth, layout_fmax(body_box.depth, rb.depth)?)?
-    LayoutBox {
-        width: total_w,
-        height: out_h,
-        depth: out_d,
-        accent_attachment: total_w * 0.5,
-        start_item,
-        end_item: state.items.len(),
-        kind: .Inner,
-    }
+    layout_centered_box(total_w, out_h, out_d, start_item, state.items.len(), .Inner)
 }
 
 priv fn layout_wrap_delimiters<M: MathMetrics>(
@@ -594,20 +521,14 @@ priv fn layout_delimited<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    if (left != 0 && !is_unicode_scalar(left)) || (right != 0 && !is_unicode_scalar(right)) {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    let body_node = layout_read_node(doc, body)?
+    layout_check_delimiter_cp(left)?
+    layout_check_delimiter_cp(right)?
+    let body_node = layout_peek_node(doc, body, state)?
     let axis = state.constants.axis_height * sz
     layout_check_finite(axis)?
     match body_node {
         .Middle { codepoint } => {
-            if codepoint != 0 && !is_unicode_scalar(codepoint) {
-                fail LayoutError { kind: .InvalidDocument }
-            }
+            layout_check_delimiter_cp(codepoint)?
             state.visits += 1
             let target_h = layout_delimiter_target_height(0.0, 0.0, axis, sz)?
             let mid_box = layout_single_delimiter(codepoint, target_h, axis, sz, .Ord, mut state, metrics)?
@@ -622,7 +543,10 @@ priv fn layout_delimited<M: MathMetrics>(
             let target_h = layout_delimiter_target_height(collected.max_height, collected.max_depth, axis, sz)?
             for m in 0..middles.len() {
                 let slot = middles[m]
+                let saved_color = state.current_color
+                state.current_color = slot.color
                 let mb = layout_single_delimiter(slot.codepoint, target_h, axis, sz, .Ord, mut state, metrics)?
+                state.current_color = saved_color
                 let prev = children[slot.index]
                 children[slot.index] = LayoutRowChild { b: mb, ..prev }
             }
@@ -641,7 +565,9 @@ priv fn layout_delimited<M: MathMetrics>(
 priv fn accent_glyph_codepoint(kind: AccentKind) -> Option<u32> {
     match kind {
         .Hat => .Some(0x02C6)
+        .WideHat => .Some(0x0302)
         .Tilde => .Some(0x02DC)
+        .WideTilde => .Some(0x0303)
         .Vec => .Some(0x2192)
         .Dot => .Some(0x02D9)
         .Ddot => .Some(0x00A8)
@@ -650,8 +576,90 @@ priv fn accent_glyph_codepoint(kind: AccentKind) -> Option<u32> {
         .Breve => .Some(0x02D8)
         .Check => .Some(0x02C7)
         .Ring => .Some(0x02DA)
+        .Overbrace => .Some(0x23DE)
+        .Underbrace => .Some(0x23DF)
         .Bar | .Underline => .None
     }
+}
+
+priv fn layout_horizontal_brace<M: MathMetrics>(
+    kind: AccentKind,
+    codepoint: u32,
+    body_box: LayoutBox,
+    gap: f32,
+    font_size: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let finished_body = layout_finish_box(body_box)?
+    let brace_metrics = layout_glyph_metrics(metrics, codepoint)?
+    let position: Node.StackPosition = if kind is .Overbrace { .Over } else { .Under }
+    let target_width = layout_fmax(finished_body.width, 0.25 * font_size)?
+    let brace_box = layout_stretchy_horizontal(codepoint, brace_metrics, target_width, font_size, .Brace(position), mut state, metrics)?
+    let total_width = layout_fmax(finished_body.width, brace_box.width)?
+    let body_x = (total_width - finished_body.width) * 0.5
+    let brace_x = (total_width - brace_box.width) * 0.5
+    let brace_gap = layout_nonneg(gap)?
+    let brace_y = match position {
+        .Over => finished_body.height + brace_gap + brace_box.depth
+        .Under => 0.0 - (finished_body.depth + brace_gap + brace_box.height)
+    }
+    layout_translate(mut state, finished_body.start_item, finished_body.end_item, body_x, 0.0)?
+    layout_translate(mut state, brace_box.start_item, brace_box.end_item, brace_x, brace_y)?
+    let height = layout_nonneg(layout_fmax(finished_body.height, brace_y + brace_box.height)?)?
+    let depth = layout_nonneg(layout_fmax(finished_body.depth, brace_box.depth - brace_y)?)?
+    let width = layout_nonneg(total_width)?
+    LayoutBox { default_limits: .Limits, ..layout_centered_box(width, height, depth, start_item, state.items.len(), .Op) }
+}
+
+priv fn layout_extensible_arrow<M: MathMetrics>(
+    doc: MathDoc,
+    direction: Node.ArrowDirection,
+    above: NodeId,
+    below: Option<NodeId>,
+    st: StyleState,
+    font_size: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let above_box = layout_finish_box(layout_node(doc, above, st.superscript(), mut state, metrics)?)?
+    let below_box = if below is .Some(below_id) {
+        layout_finish_box(layout_node(doc, below_id, st.subscript(), mut state, metrics)?)?
+    } else {
+        layout_empty_box(state.items.len(), .Ord, false)
+    }
+    let label_width = layout_fmax(above_box.width, below_box.width)?
+    // Pad non-empty labels by 0.25 em per side (0.5 em total) so the arrowhead clears the label.
+    let padding = if label_width > 0.0 { 0.5 * font_size } else { 0.0 }
+    let codepoint: u32 = match direction {
+        .Left => 0x2190
+        .Right => 0x2192
+    }
+    let arrow_metrics = layout_glyph_metrics(metrics, codepoint)?
+    let base_width = layout_nonneg(arrow_metrics.advance * font_size)?
+    let target_width = layout_fmax(base_width, label_width + padding)?
+    let arrow_box = layout_stretchy_horizontal(
+        codepoint,
+        arrow_metrics,
+        target_width,
+        font_size,
+        .Arrow(direction),
+        mut state,
+        metrics,
+    )?
+    let stacked = layout_scripts_limits(
+        arrow_box,
+        !below_box.is_empty,
+        below_box,
+        !above_box.is_empty,
+        above_box,
+        font_size,
+        start_item,
+        mut state,
+    )?
+    LayoutBox { is_big_op: false, default_limits: .NoLimits, kind: .Rel, ..stacked }
 }
 
 priv fn layout_accent<M: MathMetrics>(
@@ -664,8 +672,8 @@ priv fn layout_accent<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    // TeXbook Appendix G Rule 10 leaves \underline uncramped; Rule 9 and Rule 12 cramp the body.
-    let body_st = if kind is .Underline { st } else { st.cramp() }
+    // TeXbook Appendix G Rule 10 leaves \underline uncramped; this layouter also leaves \underbrace uncramped by convention, while Rules 9 and 12 cramp the body.
+    let body_st = if kind is .Underline | .Underbrace { st } else { st.cramp() }
     let body_box = layout_node(doc, body, body_st, mut state, metrics)?
     let gap = state.constants.overbar_vertical_gap * sz
     let anchor_x = body_box.accent_attachment
@@ -688,55 +696,52 @@ priv fn layout_accent<M: MathMetrics>(
                 layout_translate(mut state, body_box.start_item, body_box.end_item, pad, 0.0)?
             }
             let extra = layout_nonneg(raw_thick)?
+            // MathConstants currently exposes overbar_* only; reuse it for the underbar rule.
+            let bar_y = if kind is .Bar { body_box.height + gap } else { 0.0 - (body_box.depth + gap + theta) }
+            layout_check_finite(bar_y)?
+            layout_push_item(mut state, .Rule { x: 0.0, y: bar_y, width: bar_w, height: theta })?
             if kind is .Bar {
-                let bar_y = body_box.height + gap
-                layout_check_finite(bar_y)?
-                layout_push_item(mut state, PlacedItem.Rule { x: 0.0, y: bar_y, width: bar_w, height: theta })?
                 out_h = layout_fmax(out_h, bar_y + theta + extra)?
             } else {
-                // MathConstants currently exposes overbar_* only; reuse it for the underbar rule.
-                let bar_y = 0.0 - (body_box.depth + gap + theta)
-                layout_check_finite(bar_y)?
-                layout_push_item(mut state, PlacedItem.Rule { x: 0.0, y: bar_y, width: bar_w, height: theta })?
                 out_d = layout_fmax(out_d, body_box.depth + gap + theta + extra)?
             }
             out_w = bar_w
             out_att = bar_w * 0.5
         }
-        .Some(acc_cp) => {
-            let acc_sz = if kind is .Vec { sz * 0.65 } else { sz }
-            let gm = MathMetrics.glyph_metrics(metrics, acc_cp)
-            layout_validate_glyph_metrics(gm)?
-            let acc_w = layout_nonneg(gm.advance * acc_sz)?
-            let acc_asc = layout_nonneg(gm.ascent * acc_sz)?
-            let acc_desc = layout_nonneg(gm.descent * acc_sz)?
-            let acc_anchor = gm.accent_attachment * acc_sz
-            layout_check_finite(acc_anchor)?
-            let raw_acc_x = anchor_x - acc_anchor
-            let body_shift_x: f32 = if raw_acc_x < 0.0 { 0.0 - raw_acc_x } else { 0.0 }
-            let acc_x: f32 = if raw_acc_x < 0.0 { 0.0 } else { raw_acc_x }
+        .Some(codepoint) if kind is .Overbrace | .Underbrace => {
+            return layout_horizontal_brace(kind, codepoint, body_box, gap, sz, start_item, mut state, metrics)?
+        }
+        .Some(codepoint) => {
+            let accent_metrics = layout_glyph_metrics(metrics, codepoint)?
+            let accent_box = if kind is .WideHat | .WideTilde {
+                layout_stretchy_horizontal(codepoint, accent_metrics, body_box.width, sz, .Accent, mut state, metrics)?
+            } else {
+                let accent_size = if kind is .Vec { sz * 0.65 } else { sz }
+                let accent_start = state.items.len()
+                let width = layout_nonneg(accent_metrics.advance * accent_size)?
+                let ascent = layout_nonneg(accent_metrics.ascent * accent_size)?
+                let descent = layout_nonneg(accent_metrics.descent * accent_size)?
+                let attachment = accent_metrics.accent_attachment * accent_size
+                layout_emit_glyph_box(mut state, codepoint, accent_metrics.glyph_id, accent_size, width, ascent, descent, 0.0, attachment, false, .Auto, accent_start, .Ord)?
+            }
+            let raw_accent_x = anchor_x - accent_box.accent_attachment
+            let body_shift_x = if raw_accent_x < 0.0 { 0.0 - raw_accent_x } else { 0.0 }
+            let accent_x = if raw_accent_x < 0.0 { 0.0 } else { raw_accent_x }
             if body_shift_x > 0.0 {
                 layout_translate(mut state, body_box.start_item, body_box.end_item, body_shift_x, 0.0)?
             }
-            let acc_y: f32 = if kind is .Vec {
+            let accent_y = if kind is .Vec {
                 // U+2192 sits on the baseline/x-height rather than above accentBaseHeight.
-                body_box.height + gap * 0.4 + acc_desc
+                body_box.height + gap * 0.4 + accent_box.depth
             } else {
                 let base_cap = layout_nonneg(state.constants.accent_base_height * sz)?
                 let clamped = layout_fmin(body_box.height, base_cap)?
                 layout_nonneg(body_box.height - clamped)?
             }
-            layout_check_finite(acc_y)?
-            layout_push_item(mut state, PlacedItem.Glyph {
-                x: acc_x,
-                y: acc_y,
-                size: acc_sz,
-                codepoint: acc_cp,
-                glyph_id: gm.glyph_id,
-            })?
-            out_h = layout_fmax(out_h, acc_y + acc_asc)?
-            out_d = layout_fmax(out_d, acc_desc - acc_y)?
-            out_w = layout_fmax(body_box.width + body_shift_x, acc_x + acc_w)?
+            layout_translate(mut state, accent_box.start_item, accent_box.end_item, accent_x, accent_y)?
+            out_h = layout_fmax(out_h, accent_y + accent_box.height)?
+            out_d = layout_fmax(out_d, accent_box.depth - accent_y)?
+            out_w = layout_fmax(body_box.width + body_shift_x, accent_x + accent_box.width)?
             out_att = anchor_x + body_shift_x
         }
     }
@@ -759,10 +764,7 @@ priv fn layout_aligned_cell<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    if state.depth >= LAYOUT_MAX_DEPTH || state.visits >= LAYOUT_MAX_VISITS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    let node = layout_read_node(doc, id)?
+    let node = layout_peek_node(doc, id, state)?
     match node {
         .Row { items } => {
             state.visits += 1
@@ -791,9 +793,7 @@ priv fn layout_aligned_cell<M: MathMetrics>(
 }
 
 priv fn layout_dimension_pt(dim: Node.Dimension, sz: f32, state: LayoutState) -> f32 fails { LayoutError } {
-    if !std.f32.is_finite(dim.value) {
-        fail LayoutError { kind: .InvalidDocument }
-    }
+    layout_fail_if(!std.f32.is_finite(dim.value), .InvalidDocument)?
     let unit_pt: f32 = match dim.unit {
         .Point => 1.0
         .BigPoint => 72.27 / 72.0
@@ -811,9 +811,7 @@ priv fn layout_dimension_pt(dim: Node.Dimension, sz: f32, state: LayoutState) ->
     }
     layout_check_finite(unit_pt)?
     let pt = dim.value * unit_pt
-    if !std.f32.is_finite(pt) || std.f32.abs(pt) > MAX_LOGICAL_DIM {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if(!std.f32.is_finite(pt) || std.f32.abs(pt) > MAX_LOGICAL_DIM, .LimitExceeded)?
     pt
 }
 
@@ -832,9 +830,13 @@ priv fn layout_emit_hlines(
     rule_t: f32,
     double_sep: f32,
 ) -> f32 fails { LayoutError } {
+    let line_count = count.to_u64()
+    if line_count == 0 {
+        return top_y
+    }
+    layout_charge_visits(mut state, line_count)?
     let cur = top_y
-    let n = count.to_u64()
-    for i in 0..n {
+    for i in 0..line_count {
         if i > 0 {
             cur = cur - double_sep
         }
@@ -857,36 +859,27 @@ priv fn layout_validate_table_spec(
     r_count: u64,
     c_count: u64,
     sz: f32,
-    state: LayoutState,
+    mut state: LayoutState,
 ) -> ValidatedTable fails { LayoutError } {
     let spec = match table {
         .Some(idx) => {
-            if idx.to_u64() >= doc.tables.len() {
-                fail LayoutError { kind: .InvalidDocument }
-            }
+            layout_fail_if(idx.to_u64() >= doc.tables.len(), .InvalidDocument)?
             doc.tables[idx.to_u64()]
         }
         .None => {
-            if kind is .Array {
-                fail LayoutError { kind: .InvalidDocument }
-            }
+            layout_fail_if(kind is .Array, .InvalidDocument)?
             return ValidatedTable { spec: MathDoc.TableLayout {}, row_gaps_pt: [] }
         }
     }
     layout_check_range(doc.columns.len(), spec.columns)?
     layout_check_range(doc.row_gaps.len(), spec.row_gaps)?
     layout_check_range(doc.row_rules.len(), spec.row_rules)?
-    if !(kind is .Array) && (spec.columns.len != 0 || spec.row_rules.len != 0) {
-        fail LayoutError { kind: .InvalidDocument }
-    }
+    let column_count = spec.columns.len.to_u64()
     let gap_len = spec.row_gaps.len.to_u64()
-    if gap_len != 0 && gap_len != r_count {
-        fail LayoutError { kind: .InvalidDocument }
-    }
     let rule_len = spec.row_rules.len.to_u64()
-    if rule_len != 0 && rule_len != r_count + 1 {
-        fail LayoutError { kind: .InvalidDocument }
-    }
+    layout_fail_if(!(kind is .Array) && (column_count != 0 || rule_len != 0), .InvalidDocument)?
+    layout_fail_if(gap_len != 0 && gap_len != r_count, .InvalidDocument)?
+    layout_fail_if(rule_len != 0 && rule_len != r_count + 1, .InvalidDocument)?
     let gap_start = spec.row_gaps.start.to_u64()
     let row_gaps_pt: Vec<f32> = Vec.with_capacity(gap_len)
     for i in 0..gap_len {
@@ -896,30 +889,25 @@ priv fn layout_validate_table_spec(
     let total_hlines: u64 = 0
     for i in 0..rule_len {
         let hc = doc.row_rules[rule_start + i].to_u64()
-        if hc > MAX_ITEMS - total_hlines {
-            fail LayoutError { kind: .LimitExceeded }
-        }
+        layout_fail_if(hc > state.max_items - total_hlines, .LimitExceeded)?
         total_hlines += hc
     }
     if kind is .Array {
-        if spec.columns.len == 0 {
-            fail LayoutError { kind: .InvalidDocument }
-        }
+        layout_fail_if(column_count == 0, .InvalidDocument)?
+        // Each valid array format holds at most state.max_matrix_cells columns and rules.
+        layout_fail_if(column_count > 2 * state.max_matrix_cells, .LimitExceeded)?
+        layout_charge_visits(mut state, column_count)?
         let col_start = spec.columns.start.to_u64()
         let declared_cols: u64 = 0
         let vrules: u64 = 0
-        for i in 0..spec.columns.len.to_u64() {
+        for i in 0..column_count {
             match doc.columns[col_start + i] {
                 .Column => declared_cols += 1
                 .Rule => vrules += 1
             }
         }
-        if declared_cols > MAX_MATRIX_CELLS || vrules > MAX_MATRIX_CELLS {
-            fail LayoutError { kind: .LimitExceeded }
-        }
-        if declared_cols == 0 || (r_count > 0 && declared_cols != c_count) {
-            fail LayoutError { kind: .InvalidDocument }
-        }
+        layout_fail_if(declared_cols > state.max_matrix_cells || vrules > state.max_matrix_cells, .LimitExceeded)?
+        layout_fail_if(declared_cols == 0 || (r_count > 0 && declared_cols != c_count), .InvalidDocument)?
     }
     ValidatedTable { spec, row_gaps_pt }
 }
@@ -947,27 +935,14 @@ priv fn layout_matrix<M: MathMetrics>(
 ) -> LayoutBox fails { LayoutError } {
     let r_count = rows.to_u64()
     let c_count = cols.to_u64()
-    if (kind is .Gathered | .Substack) && c_count > 1 {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    if (r_count == 0) != (c_count == 0) {
-        fail LayoutError { kind: .InvalidDocument }
-    }
-    if r_count > MAX_MATRIX_CELLS || c_count > MAX_MATRIX_CELLS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    if r_count > 0 && c_count > MAX_MATRIX_CELLS / r_count {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if((kind is .Gathered | .Substack) && c_count > 1, .InvalidDocument)?
+    layout_fail_if((r_count == 0) != (c_count == 0), .InvalidDocument)?
+    // Both counts are 0 or both are >= 1 (checked above), so this single division also bounds r_count, c_count, and their product.
+    layout_fail_if(r_count > 0 && c_count > state.max_matrix_cells / r_count, .LimitExceeded)?
     let total_cells = r_count * c_count
-    if total_cells > MAX_MATRIX_CELLS {
-        fail LayoutError { kind: .LimitExceeded }
-    }
-    if cells.len.to_u64() != total_cells {
-        fail LayoutError { kind: .InvalidDocument }
-    }
+    layout_fail_if(cells.len.to_u64() != total_cells, .InvalidDocument)?
     layout_check_range(doc.children.len(), cells)?
-    let validated = layout_validate_table_spec(doc, kind, table, r_count, c_count, sz, state)?
+    let validated = layout_validate_table_spec(doc, kind, table, r_count, c_count, sz, mut state)?
     let spec = validated.spec
     let row_gaps_pt = move validated.row_gaps_pt
 
@@ -1011,7 +986,7 @@ priv fn layout_matrix<M: MathMetrics>(
         }
     }
 
-    let rule_t = layout_fmax(0.01 * sz, state.constants.fraction_rule_thickness * sz)?
+    let rule_t = layout_rule_thickness(sz, state)?
     let double_sep = 0.2 * sz
     let col_x: Vec<f32> = Vec.with_capacity(c_count)
     let col_align: Vec<Node.Alignment> = Vec.with_capacity(c_count)
@@ -1066,9 +1041,7 @@ priv fn layout_matrix<M: MathMetrics>(
         }
     }
     let total_w = layout_nonneg(cur_x)?
-    if total_w > MAX_LOGICAL_DIM {
-        fail LayoutError { kind: .LimitExceeded }
-    }
+    layout_fail_if(total_w > MAX_LOGICAL_DIM, .LimitExceeded)?
 
     let base_row_gap: f32 = match kind {
         .Small => 0.1 * sz
@@ -1096,16 +1069,12 @@ priv fn layout_matrix<M: MathMetrics>(
             }
         }
         layout_check_finite(total_h)?
-        if total_h > MAX_LOGICAL_DIM {
-            fail LayoutError { kind: .LimitExceeded }
-        }
+        layout_fail_if(total_h > MAX_LOGICAL_DIM, .LimitExceeded)?
     }
     if has_rules {
         total_h = total_h + layout_hline_block_height(doc.row_rules[rule_start + r_count], rule_t, double_sep)?
         layout_check_finite(total_h)?
-        if total_h > MAX_LOGICAL_DIM {
-            fail LayoutError { kind: .LimitExceeded }
-        }
+        layout_fail_if(total_h > MAX_LOGICAL_DIM, .LimitExceeded)?
     }
 
     let axis = state.constants.axis_height * sz
@@ -1146,14 +1115,7 @@ priv fn layout_matrix<M: MathMetrics>(
         layout_push_item(mut state, PlacedItem.Rule { x: vrule_xs[i], y: bot_y, width: rule_t, height: total_h })?
     }
 
-    let body_box = LayoutBox {
-        width: total_w,
-        height: layout_nonneg(top_y)?,
-        depth: layout_nonneg(0.0 - bot_y)?,
-        accent_attachment: total_w * 0.5,
-        start_item,
-        end_item: state.items.len(),
-    }
+    let body_box = layout_centered_box(total_w, layout_nonneg(top_y)?, layout_nonneg(0.0 - bot_y)?, start_item, state.items.len(), .Ord)
     layout_wrap_matrix(kind, body_box, start_item, sz, mut state, metrics)?
 }
 
@@ -1165,14 +1127,93 @@ priv fn layout_wrap_matrix<M: MathMetrics>(
     mut state: LayoutState,
     metrics: M,
 ) -> LayoutBox fails { LayoutError } {
-    match kind {
-        .Paren => layout_wrap_delimiters(0x28, 0x29, body_box, start_item, sz, mut state, metrics)?
-        .Bracket => layout_wrap_delimiters(0x5B, 0x5D, body_box, start_item, sz, mut state, metrics)?
-        .Brace => layout_wrap_delimiters(0x7B, 0x7D, body_box, start_item, sz, mut state, metrics)?
-        .SingleBar => layout_wrap_delimiters(0x7C, 0x7C, body_box, start_item, sz, mut state, metrics)?
+    let (left, right): (u32, u32) = match kind {
+        .Paren => (0x28, 0x29)
+        .Bracket => (0x5B, 0x5D)
+        .Brace => (0x7B, 0x7D)
+        .SingleBar => (0x7C, 0x7C)
         // Matches `\|`, `\Vert`, `\lVert`, `\rVert` in symbols.blood and FallbackMetrics delimiter extents.
-        .DoubleBar => layout_wrap_delimiters(0x2225, 0x2225, body_box, start_item, sz, mut state, metrics)?
-        .Cases => layout_wrap_delimiters(0x7B, 0, body_box, start_item, sz, mut state, metrics)?
-        .Plain | .Small | .Aligned | .Gathered | .Array | .Substack => body_box
+        .DoubleBar => (0x2225, 0x2225)
+        .Cases => (0x7B, 0)
+        .Plain | .Small | .Aligned | .Gathered | .Array | .Substack => return body_box
     }
+    layout_wrap_delimiters(left, right, body_box, start_item, sz, mut state, metrics)?
+}
+
+priv fn layout_rule_thickness(font_size: f32, state: LayoutState) -> f32 fails { LayoutError } {
+    layout_fmax(0.01 * font_size, state.constants.fraction_rule_thickness * font_size)?
+}
+
+priv fn layout_phantom<M: MathMetrics>(
+    doc: MathDoc,
+    kind: Node.PhantomKind,
+    body: NodeId,
+    st: StyleState,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    state.phantom_depth += 1
+    let body_box = layout_finish_box(layout_node(doc, body, st, mut state, metrics)?)?
+    state.phantom_depth -= 1
+    state.items.truncate(start_item)
+    let (width, height, depth): (f32, f32, f32) = match kind {
+        .Full => (body_box.width, body_box.height, body_box.depth)
+        .Horizontal => (body_box.width, 0.0, 0.0)
+        .Vertical => (0.0, body_box.height, body_box.depth)
+    }
+    LayoutBox { is_empty: body_box.is_empty, ..layout_centered_box(width, height, depth, start_item, start_item, .Ord) }
+}
+
+priv fn layout_boxed<M: MathMetrics>(
+    doc: MathDoc,
+    body: NodeId,
+    st: StyleState,
+    font_size: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let body_box = layout_finish_box(layout_node(doc, body, st, mut state, metrics)?)?
+    let rule_thickness = layout_rule_thickness(font_size, state)?
+    // Standard LaTeX `\fboxsep` is 3pt at 10pt (0.3 em).
+    let padding = 0.3 * font_size
+    let inset = rule_thickness + padding
+    layout_translate(mut state, body_box.start_item, body_box.end_item, inset, 0.0)?
+    let width = layout_nonneg(body_box.width + 2.0 * inset)?
+    let height = layout_nonneg(body_box.height + inset)?
+    let depth = layout_nonneg(body_box.depth + inset)?
+    let bottom_y = 0.0 - depth
+    let top_y = height - rule_thickness
+    let side_y = bottom_y + rule_thickness
+    let side_height = layout_nonneg(top_y - side_y)?
+    // Side rules sit strictly between the bottom and top rules so translucent corners do not double-blend.
+    layout_push_item(mut state, .Rule { x: 0.0, y: bottom_y, width, height: rule_thickness })?
+    layout_push_item(mut state, .Rule { x: 0.0, y: top_y, width, height: rule_thickness })?
+    layout_push_item(mut state, .Rule { x: 0.0, y: side_y, width: rule_thickness, height: side_height })?
+    layout_push_item(mut state, .Rule { x: width - rule_thickness, y: side_y, width: rule_thickness, height: side_height })?
+    layout_centered_box(width, height, depth, start_item, state.items.len(), .Ord)
+}
+
+priv fn layout_cancel<M: MathMetrics>(
+    doc: MathDoc,
+    kind: Node.CancelKind,
+    body: NodeId,
+    st: StyleState,
+    font_size: f32,
+    start_item: u64,
+    mut state: LayoutState,
+    metrics: M,
+) -> LayoutBox fails { LayoutError } {
+    let body_box = layout_finish_box(layout_node(doc, body, st, mut state, metrics)?)?
+    let thickness = layout_rule_thickness(font_size, state)?
+    let bottom_y = 0.0 - body_box.depth
+    let top_y = body_box.height
+    if kind is .Up | .Cross {
+        layout_push_item(mut state, .Line { x0: 0.0, y0: bottom_y, x1: body_box.width, y1: top_y, thickness })?
+    }
+    if kind is .Down | .Cross {
+        layout_push_item(mut state, .Line { x0: 0.0, y0: top_y, x1: body_box.width, y1: bottom_y, thickness })?
+    }
+    layout_centered_box(body_box.width, body_box.height, body_box.depth, start_item, state.items.len(), .Ord)
 }

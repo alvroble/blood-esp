@@ -2,11 +2,11 @@
 /// on a path, and the span arithmetic cfg_passes.blood folds over the graph.
 namespace blood.check;
 
-/// What a refined slot may assume about an unsigned integer value on one path.
+/// What a refined slot may assume about an integer value on one path (signed values use ranks).
 @derive(Copy)
-pub struct Fact { local: u32, span: IntSpan, named: bool = false }
+pub struct Fact { local: u32, span: IntSpan }
 
-/// Combined unsigned interval knowledge on a path: unconstrained, non-empty, or contradictory.
+/// Combined integer interval knowledge on a path: unconstrained, non-empty, or contradictory.
 @derive(Copy, Eq)
 pub enum RangeFact { Unknown, Span { span: IntSpan }, Empty }
 
@@ -29,6 +29,12 @@ pub fn pre_cmp(op: std.meta.BinOp, a: IntSpan, k: u64) -> PreDecision {
         std.meta.BinOp.Lt => if a.hi < k { PreDecision.Proven } else if a.lo >= k { PreDecision.Violated } else { PreDecision.Unknown },
         std.meta.BinOp.Ge => if a.lo >= k { PreDecision.Proven } else if a.hi < k { PreDecision.Violated } else { PreDecision.Unknown },
         std.meta.BinOp.Gt => if a.lo > k { PreDecision.Proven } else if a.hi <= k { PreDecision.Violated } else { PreDecision.Unknown },
+        std.meta.BinOp.Eq => if a.lo == k && a.hi == k { .Proven }
+            else if k < a.lo || k > a.hi { .Violated }
+            else { .Unknown },
+        std.meta.BinOp.Ne => if k < a.lo || k > a.hi { .Proven }
+            else if a.lo == k && a.hi == k { .Violated }
+            else { .Unknown },
         _ => PreDecision.Unknown
     }
 }
@@ -77,7 +83,7 @@ pub fn range_negate(op: std.meta.BinOp) -> Option<std.meta.BinOp> {
         blood.prove.CmpOp.Gt => Option.Some(std.meta.BinOp.Gt)
         blood.prove.CmpOp.Ge => Option.Some(std.meta.BinOp.Ge)
         blood.prove.CmpOp.Eq => Option.Some(std.meta.BinOp.Eq)
-        blood.prove.CmpOp.Ne => Option.None
+        blood.prove.CmpOp.Ne => Option.Some(std.meta.BinOp.Ne)
     }
 }
 
@@ -94,6 +100,29 @@ pub fn range_arith(op: std.meta.BinOp, a: IntSpan, b: IntSpan, max: u64) -> Opti
         _ => Option<blood.prove.UnsignedSpan>.None
     }
     law_from_uspan(res)
+}
+
+/// Strict (no-overflow) signed interval arithmetic over ordered signed ranks of width `bits`,
+/// delegating to `blood.prove.sspan_arith`.
+priv fn range_arith_signed(
+    op: std.meta.BinOp,
+    a: IntSpan,
+    b: IntSpan,
+    bits: u8,
+) -> Option<IntSpan> {
+    if !law_signed_width_ok(bits) { return .None }
+    let sop: blood.prove.SignedArithOp = match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div => .Div
+        .Rem => .Rem
+        _ => return .None
+    }
+    let sa = (blood.prove.unbias_i64(a.lo), blood.prove.unbias_i64(a.hi))
+    let sb = (blood.prove.unbias_i64(b.lo), blood.prove.unbias_i64(b.hi))
+    let (lo, hi) = blood.prove.sspan_arith(sop, bits, sa, sb) ?? return .None
+    .Some(IntSpan { lo: blood.prove.bias_i64(lo), hi: blood.prove.bias_i64(hi) })
 }
 
 pub fn range_meet(a: IntSpan, b: IntSpan) -> Option<IntSpan> { law_meet(a, b) }

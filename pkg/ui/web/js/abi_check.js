@@ -61,12 +61,15 @@ function parsePackedStruct(src, name) {
 
 export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')) {
   const read = rel => readFile(resolve(repoRoot, rel), 'utf8')
-  const [uiTypes, gpuAbi, gpuEncode, shellCore, a11y, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
+  const [uiTypes, gpuAbi, uiAbi, gpuEncode, canvas, shellCore, a11y, sem, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
     read('pkg/ui/mac/ui_types.h'),
     read('pkg/ui/gpu/abi.blood'),
+    read('pkg/ui/abi.blood'),
     read('pkg/ui/gpu/encode.blood'),
+    read('pkg/ui/canvas.blood'),
     read('pkg/ui/window/core.blood'),
     read('pkg/ui/a11y.blood'),
+    read('pkg/ui/sem.blood'),
     read('pkg/ui/field/input.blood'),
     read('pkg/ui/linux/shaders.wgsl.inc'),
     read('pkg/ui/web/surface.blood'),
@@ -99,6 +102,10 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['sizeMilli', 'size_milli'], ['face', 'face'], ['align', 'align'], ['rgba', 'rgba'],
     ['shift', 'shift'], ['loose', 'loose'], ['fadeY', 'fade_y'],
   ]) checkOff('TextRun', f, abi.RUN[k])
+
+  for (const [k, f] of [
+    ['ctrl', 'ctrl'], ['endW', 'end_w'], ['arc', 'arc'], ['ink', 'ink'], ['meta', 'meta'],
+  ]) checkOff('StrokeInst', f, abi.STROKE[k])
 
   checkOff('ClipRect', 'rect', abi.CLIP.rect)
   checkOff('ClipRect', 'radii', abi.CLIP.radii)
@@ -206,7 +213,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(slots.get(17), '(deadline_ns >> 32u64).to_u32()')
   assert.equal(slots.get(23), '(h.focus_rev >> 32u64).to_u32()')
 
-  const gpuConsts = parseBloodConsts(gpuAbi)
+  const gpuConsts = parseBloodConsts(`${gpuAbi}\n${uiAbi}`)
   for (const [k, c] of [
     ['rect', 'QUAD_RECT'], ['vibrancy', 'QUAD_VIBRANCY'], ['glass', 'QUAD_GLASS'],
     ['glassPill', 'QUAD_GLASS_PILL'], ['glow', 'QUAD_GLOW'], ['gradient', 'QUAD_GRADIENT'],
@@ -219,6 +226,24 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK, gpuConsts.get('QUAD_OVERLAY_BAND_MASK'))
   assert.equal(gpuConsts.get('IMAGE_OVERLAY_BAND_SHIFT'), abi.QUAD_OVERLAY_BAND_SHIFT)
   assert.equal(gpuConsts.get('IMAGE_OVERLAY_BAND_MASK'), abi.QUAD_OVERLAY_BAND_MASK)
+  for (const [k, c] of [
+    ['line', 'STROKE_LINE'], ['bezier', 'STROKE_BEZIER'], ['arc', 'STROKE_ARC'],
+  ]) assert.equal(abi.STROKE_KIND[k], gpuConsts.get(c), `${c} drift`)
+  assert.equal(abi.CAP_ROUND, gpuConsts.get('CAP_ROUND'), 'CAP_ROUND drift')
+  assert.equal(abi.CAP_DASH, gpuConsts.get('CAP_DASH'), 'CAP_DASH drift')
+  assert.equal(gpuConsts.get('STROKE_BAND_SHIFT'), abi.QUAD_OVERLAY_BAND_SHIFT, 'STROKE_BAND_SHIFT drift')
+  assert.equal(gpuConsts.get('STROKE_BAND_MASK'), abi.QUAD_OVERLAY_BAND_MASK, 'STROKE_BAND_MASK drift')
+  const strokeOvMatch = canvas.match(/^pub const STROKE_OVERLAY\s*:\s*u32\s*=\s*(.+?)\s*(?:\/\/.*)?$/m)
+  assert.ok(strokeOvMatch, 'Could not find pub const STROKE_OVERLAY')
+  const strokeOvExpr = strokeOvMatch[1]
+  const strokeOv = strokeOvExpr === 'ui.engine.QUAD_OVERLAY'
+    ? gpuConsts.get('QUAD_OVERLAY')
+    : /^(?:\d+|0x[0-9a-fA-F]+)(?:u32)?$/.test(strokeOvExpr)
+      ? Number(strokeOvExpr.replace(/u32$/, ''))
+      : undefined
+  assert.equal(strokeOv, abi.QUAD_OVERLAY, 'STROKE_OVERLAY drift')
+  assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (abi.CAP_ROUND | abi.QUAD_OVERLAY | abi.CAP_DASH), 0, 'STROKE_BAND_MASK bit collision')
+  assert.equal((abi.CAP_ROUND & abi.QUAD_OVERLAY) | (abi.CAP_ROUND & abi.CAP_DASH) | (abi.QUAD_OVERLAY & abi.CAP_DASH), 0, 'stroke cap/overlay bit collision')
   assert.equal(abi.QUAD_FIELD_MARK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_OVERLAY_BAND_MASK | 0xffff0000), 0, 'QUAD_FIELD_MARK bit collision')
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_FIELD_MARK | 0xffff0000), 0, 'QUAD_OVERLAY_BAND_MASK bit collision')
   assert.equal(abi.RUN_BANDED, 8)
@@ -227,8 +252,12 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.NO_CLIP, 0xffffffff)
   assert.equal(abi.NO_CLIP, gpuConsts.get('NO_CLIP'))
   assert.equal(abi.RUN_OVERLAY, 128)
-  assert.match(gpuAbi, /bit 7 overlay/, 'TextRun.align overlay bit comment drift')
-  assert.match(gpuEncode, /if (?:st\.)?overlay \{ 128u8 \} else \{ 0u8 \}/, 'gpu_encode RUN_OVERLAY bit drift')
+  assert.equal(abi.RUN_OVERLAY, gpuConsts.get('RUN_OVERLAY'))
+  assert.match(
+    gpuEncode,
+    /if (?:st\.)?overlay \{ ui\.engine\.RUN_OVERLAY \} else \{ 0u8 \}/,
+    'gpu_encode RUN_OVERLAY bit drift',
+  )
   assert.equal(abi.ICON_CLIP_INDEX, gpuConsts.get('ICON_CLIP_INDEX'))
   for (const [k, c] of [
     ['regular', 'FACE_REGULAR'], ['medium', 'FACE_MEDIUM'], ['semibold', 'FACE_SEMIBOLD'],
@@ -236,7 +265,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['tabularMono', 'FACE_TABULAR_MONO'], ['user', 'FACE_USER'],
   ]) assert.equal(abi.FACE[k], gpuConsts.get(c), `${c} drift`)
 
-  const a11yConsts = parseBloodConsts(a11y)
+  const a11yConsts = parseBloodConsts(`${a11y}\n${sem}`)
   for (const [k, c] of [
     ['checked', 'CHECKED'], ['expanded', 'EXPANDED'], ['selected', 'SELECTED'],
     ['disabled', 'DISABLED'], ['selectable', 'SELECTABLE'], ['readOnly', 'READ_ONLY'],
@@ -271,11 +300,17 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   for (const m of wgsl.matchAll(/@group\(0\)\s*@binding\((\d+)\)\s*var(?:<[^>]+>)?\s+(\w+)\s*:/g)) {
     bindings.set(m[2], Number(m[1]))
   }
-  for (const [k, name] of [
+  const group0Bindings = [
     ['uniforms', 'u'], ['quads', 'quads'], ['glyphs', 'glyphs'], ['clips', 'clips'],
     ['strokes', 'strokes'], ['images', 'images'], ['atlas', 'atlas'],
-    ['atlasSamp', 'atlas_samp'], ['triangles', 'triangles'],
-  ]) assert.equal(abi.BINDING[k], bindings.get(name), `WGSL binding @group(0) ${name} drift`)
+    ['atlasSamp', 'atlas_samp'], ['triangles', 'triangles'], ['targetPx', 'target_px'],
+  ]
+  for (const [k, name] of group0Bindings) {
+    assert.equal(abi.BINDING[k], bindings.get(name), `WGSL binding @group(0) ${name} drift`)
+  }
+  assert.equal(bindings.size, group0Bindings.length, 'WGSL @group(0) binding count drift')
+  assert.equal(abi.STRIDE.targetPx, 8, 'target_px uniform byte size drift')
+  assert.match(wgsl, /@group\(0\)\s*@binding\(9\)\s*var<uniform>\s+target_px\s*:\s*vec2<f32>;/, 'target_px WGSL type drift')
 
   // Verify decodeWakeup collapses flags into a single legal state (Quit wins over Now, Now over At).
   assert.deepEqual(abi.decodeWakeup(0, 0n), { kind: 'idle' })
